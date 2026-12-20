@@ -1,23 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Open the router admin page over the Wi-Fi network. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Inspect networks so the Wi-Fi network can be found explicitly,
+         even when Android prefers mobile data as the default network. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Read Wi-Fi connection state. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Request/bind to a specific network (needed by later phases). -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
-    <!--
-        usesCleartextTraffic is required because most home and ISP routers serve
-        their admin panel over plain HTTP on the LAN (no valid TLS certificate).
-        RouterProbe only ever talks to private IPv4 addresses, never to the internet.
-    -->
     <application
-        android:allowBackup="false"
+        android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.RouterLink"
         android:usesCleartextTraffic="true">
+        <!-- Cleartext HTTP is allowed because most router admin panels
+             are served over plain HTTP on the local network. RouterProbe
+             still refuses every host that is not a private IPv4 address. -->
 
         <activity
             android:name=".MainActivity"

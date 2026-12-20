@@ -1,8 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- DayNight theme: follows the system light/dark setting. -->
-    <style name="Theme.RouterLink" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="colorPrimary">@color/rl_primary</item>
-        <item name="colorOnPrimary">@color/rl_on_primary</item>
-    </style>
+    <!-- Material 3 DayNight: follows the system light/dark setting. -->
+    <style name="Theme.RouterLink" parent="Theme.Material3.DayNight.NoActionBar" />
 </resources>

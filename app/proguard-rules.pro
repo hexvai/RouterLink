@@ -1,1 +1,1 @@
-# RouterLink: no custom rules needed in Phase 1.
+# RouterLink Phase 1: no custom ProGuard/R8 rules needed yet.

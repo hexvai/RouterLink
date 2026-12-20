@@ -2,129 +2,128 @@ package com.routerlink.app;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
 import android.net.RouteInfo;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
 
 /**
- * Finds the WiFi {@link Network} and its gateway without depending on the system default
- * network. This matters when the router has no internet: Android then prefers mobile data,
- * so traffic must be bound to the WiFi Network object explicitly.
+ * Finds the Wi-Fi network and its default gateway.
+ *
+ * <p>The customer's router may have no internet at all. In that case
+ * Android usually prefers mobile data as the <em>default</em> network, so
+ * the default network cannot be trusted here. Instead this helper scans
+ * every network, picks the one with {@code TRANSPORT_WIFI}, and callers
+ * open connections through that {@link Network} object explicitly
+ * ({@code network.openConnection(url)}), which binds the request to Wi-Fi.
  */
 public final class NetworkHelper {
 
-    /** Snapshot of the WiFi connection. */
+    /** Snapshot of the current Wi-Fi state. Any field may be null/false. */
     public static final class WifiState {
-        /** The WiFi network, or {@code null} when not connected to WiFi. */
+        /** The Wi-Fi network, or null when Wi-Fi is not connected. */
         public final Network network;
-        /** IPv4 gateway address, or {@code null} when it could not be detected. */
-        public final String gateway;
-        /** True when Android has validated internet access on this WiFi. */
-        public final boolean hasInternet;
+        /** Default gateway IPv4 address on Wi-Fi, or null if unknown. */
+        public final String gatewayIp;
+        /** The phone's own IPv4 address on Wi-Fi, or null if unknown. */
+        public final String phoneIp;
+        /** True when the Wi-Fi network advertises internet capability. */
+        public final boolean hasInternetCapability;
+        /** True when Android has validated internet on this Wi-Fi. */
+        public final boolean internetValidated;
 
-        WifiState(Network network, String gateway, boolean hasInternet) {
+        WifiState(Network network, String gatewayIp, String phoneIp,
+                  boolean hasInternetCapability, boolean internetValidated) {
             this.network = network;
-            this.gateway = gateway;
-            this.hasInternet = hasInternet;
+            this.gatewayIp = gatewayIp;
+            this.phoneIp = phoneIp;
+            this.hasInternetCapability = hasInternetCapability;
+            this.internetValidated = internetValidated;
+        }
+
+        public boolean isConnected() {
+            return network != null;
         }
     }
 
-    private final ConnectivityManager cm;
-
-    public NetworkHelper(Context context) {
-        this.cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
+    private NetworkHelper() {
     }
 
-    public WifiState getWifiState() {
-        Network wifi = findWifiNetwork();
-        if (wifi == null) {
-            return new WifiState(null, null, false);
+    /** Returns the current Wi-Fi state; never returns null. */
+    @SuppressWarnings("deprecation") // getAllNetworks: simplest way to list Wi-Fi explicitly.
+    public static WifiState getWifiState(Context context) {
+        ConnectivityManager cm = (ConnectivityManager)
+                context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return new WifiState(null, null, null, false, false);
         }
-        NetworkCapabilities caps = cm.getNetworkCapabilities(wifi);
-        boolean internet = caps != null
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-        String gateway = findGateway(cm.getLinkProperties(wifi));
-        return new WifiState(wifi, gateway, internet);
-    }
 
-    @SuppressWarnings("deprecation") // getAllNetworks is fine for a one-shot lookup
-    private Network findWifiNetwork() {
+        Network wifi = null;
+        NetworkCapabilities wifiCaps = null;
         for (Network network : cm.getAllNetworks()) {
             NetworkCapabilities caps = cm.getNetworkCapabilities(network);
             if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                return network;
+                wifi = network;
+                wifiCaps = caps;
+                break;
             }
         }
-        return null;
+        if (wifi == null) {
+            return new WifiState(null, null, null, false, false);
+        }
+
+        String gatewayIp = null;
+        String phoneIp = null;
+        LinkProperties props = cm.getLinkProperties(wifi);
+        if (props != null) {
+            gatewayIp = findGateway(props);
+            phoneIp = findPhoneIp(props);
+        }
+
+        boolean hasInternet = wifiCaps.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        boolean validated = wifiCaps.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        return new WifiState(wifi, gatewayIp, phoneIp, hasInternet, validated);
     }
 
-    /** Prefers the default route's gateway, then any route that has an IPv4 gateway. */
-    static String findGateway(LinkProperties lp) {
-        if (lp == null) {
-            return null;
-        }
+    /**
+     * The gateway is the next hop of the default route in the Wi-Fi
+     * network's {@link LinkProperties}. Only an IPv4 gateway is returned.
+     */
+    private static String findGateway(LinkProperties props) {
         String fallback = null;
-        for (RouteInfo route : lp.getRoutes()) {
-            InetAddress gw = route.getGateway();
-            if (!(gw instanceof Inet4Address) || gw.isAnyLocalAddress()) {
+        for (RouteInfo route : props.getRoutes()) {
+            InetAddress gateway = route.getGateway();
+            if (gateway == null || !(gateway instanceof Inet4Address)) {
                 continue;
             }
+            String ip = gateway.getHostAddress();
             if (route.isDefaultRoute()) {
-                return gw.getHostAddress();
+                return ip;
             }
-            if (fallback == null) {
-                fallback = gw.getHostAddress();
+            // A route to 0.0.0.0/0 is the default route even if
+            // isDefaultRoute() is not set on some OEM builds.
+            if (route.getDestination() != null
+                    && route.getDestination().getPrefixLength() == 0
+                    && fallback == null) {
+                fallback = ip;
             }
         }
         return fallback;
     }
 
-    /**
-     * Calls {@code onChange} (on a background thread) whenever the WiFi connection changes.
-     * Pass the returned callback to {@link #stopWatching}.
-     */
-    public ConnectivityManager.NetworkCallback startWatching(final Runnable onChange) {
-        NetworkRequest request = new NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build();
-        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
-            @Override
-            public void onAvailable(Network network) {
-                onChange.run();
+    private static String findPhoneIp(LinkProperties props) {
+        for (LinkAddress address : props.getLinkAddresses()) {
+            InetAddress inet = address.getAddress();
+            if (inet instanceof Inet4Address) {
+                return inet.getHostAddress();
             }
-
-            @Override
-            public void onLost(Network network) {
-                onChange.run();
-            }
-
-            @Override
-            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                onChange.run();
-            }
-
-            @Override
-            public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
-                onChange.run();
-            }
-        };
-        cm.registerNetworkCallback(request, callback);
-        return callback;
-    }
-
-    public void stopWatching(ConnectivityManager.NetworkCallback callback) {
-        if (callback == null) {
-            return;
         }
-        try {
-            cm.unregisterNetworkCallback(callback);
-        } catch (IllegalArgumentException ignored) {
-            // Already unregistered.
-        }
+        return null;
     }
 }

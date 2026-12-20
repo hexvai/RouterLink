@@ -2,47 +2,130 @@
 
 ## Goal
 
-Let an ISP support team fix a customer's router settings from the office, using the
-customer's phone as a bridge, even when the router has no working internet.
+RouterLink lets an ISP support team securely open a customer's router
+admin web page through the customer's phone, with the user's consent. The
+phone is connected to the router's Wi-Fi (the router may have **no
+internet**) and talks to a relay server over mobile data. Support opens the
+router page from an office browser through the relay. Only the router's
+web panel is reachable — nothing else on the phone or the LAN.
 
-## Components
+## Topology
 
+```text
+Router (LAN web UI) <-WiFi-> Phone app <-mobile data WebSocket-> Relay server
+(Cloudflare Worker + Durable Object) <-> Office browser
 ```
-Router (LAN web UI) <-WiFi-> Phone app <-mobile data WebSocket-> Relay server <-> Office browser
-```
 
-| Component | Role | Phase |
-|---|---|---|
-| Phone app (`/app`, Java) | Binds to the router WiFi, forwards HTTP requests to the router, keeps a WebSocket to the relay over mobile data | 1-5 |
-| Relay server (`/server`, Cloudflare Worker + Durable Object) | Creates sessions from 6-digit codes, passes requests and responses between the office browser and the phone | 3 |
-| Office web panel | Support opens the router page through the relay | 7 |
+- **Router** — serves its admin panel over HTTP/HTTPS on the LAN, usually
+  at the default gateway address (e.g. `192.168.1.1`).
+- **Phone app** (this repo, `app/`) — Android app in Java. It joins the
+  router's Wi-Fi and, during a session, forwards HTTP requests from the
+  relay to the router and responses back. The phone is the only bridge:
+  the router itself never needs internet.
+- **Relay server** (`server/`, Phase 3) — Cloudflare Worker + Durable
+  Object, one DO instance per session code. Pairs one phone with one
+  office browser per session and relays traffic between them.
+- **Office browser** — support staff open the router page through the
+  relay as if they were on the customer's LAN.
 
-## Networking notes (phone)
+## Key networking detail
 
-- When the router WiFi has no internet, Android prefers mobile data for normal traffic.
-  The app therefore never relies on the default network.
-- Router requests use the WiFi `Network` object explicitly (`network.openConnection(url)`),
-  while the relay WebSocket uses mobile data.
+When the router has no internet, Android prefers mobile data as the
+default network. The app therefore never relies on the default network: it
+finds the `Network` with `TRANSPORT_WIFI` through `ConnectivityManager`,
+reads the gateway from that network's `LinkProperties` routes, and opens
+connections with `network.openConnection(url)` so requests stay bound to
+Wi-Fi. (Implemented in Phase 1: `NetworkHelper` + `RouterProbe`.)
 
 ## Security rules
 
-These apply from Phase 1 and must not be weakened.
+These rules are part of the design from the start, not add-ons:
 
-1. **One-time code.** A session starts from a 6-digit code that works for one session and one phone.
-2. **User consent.** Nothing starts until the phone user taps **Allow**. Support cannot start a session on its own.
-3. **Time limit.** A session ends automatically after 30 minutes.
-4. **Gateway only.** The app may only talk to the router's gateway IP, a private IPv4 address (10.x, 172.16-31.x, 192.168.x). No hostnames, no public IPs, also not after redirects.
-5. **Web ports only.** Only ports 80, 443, 8080 and 8443. No SSH, Telnet, file sharing or other ports.
-6. **Router login still required.** The app never bypasses the router's admin password.
-7. **Activity log.** Every session action (page opened, setting saved, session ended) is recorded and visible to the phone user.
-8. **Phone stays private.** No screen sharing, camera, microphone, location, contacts, files or access to other devices on the LAN.
-9. **Easy stop.** The user can end the session at any time. It also ends when the app is closed, goes to the background for about a minute, or the phone leaves the router WiFi.
+1. **One-time code** — a session starts with a short one-time code (planned:
+   6 digits) that the customer reads to support. Codes expire quickly and
+   cannot be reused.
+2. **User Allow** — nothing is reachable until the customer taps **Allow**
+   in the app for that specific session.
+3. **30 minute timeout** — sessions end automatically after at most
+   30 minutes, and the customer can stop a session at any time.
+4. **Only the gateway, only web ports** — the phone only ever connects to
+   the router's gateway IP, and only on whitelisted web ports
+   **80, 443, 8080, 8443**. The host must be a private IPv4 address
+   (10.x, 172.16–31.x, 192.168.x); public IPs and hostnames are refused,
+   including in redirects. No other LAN device, port or phone service is
+   reachable.
+5. **Activity log** — the app shows/logs session activity (start, stop,
+   requests) so the customer can see what happened.
 
-## Phase 1 implementation
+Already enforced: rule 4's private-IP and port checks in `RouterProbe`
+(Phase 1) and in `ReverseProxy` (Phase 2), where the target host is
+always the configured gateway and the relay cannot choose another host.
+The code, consent, timeout and log arrive with the relay phases.
 
-| File | Purpose |
-|---|---|
-| `NetworkHelper` | Finds the WiFi `Network` and gateway, watches for WiFi changes |
-| `RouterProbe` | One GET through the WiFi network, max 3 redirects, 5 s timeouts, enforces rules 4 and 5 |
-| `IpUtils` | Strict IPv4 parsing and private-range check (no DNS, no octal forms) |
-| `MainActivity` | Minimal UI: WiFi status, gateway, optional override, test button, result |
+## Relay protocol (Phase 2, protocol version 1)
+
+JSON text messages over one WebSocket connection from phone to relay.
+The phone connects out (so no inbound ports are needed on mobile data)
+and speaks first:
+
+```text
+phone -> relay  {"type":"hello","protocol":1,"app":"RouterLink","version":"0.2.0"}
+relay -> phone  {"type":"http_request","id":"<unique>","method":"GET",
+                 "scheme":"http","port":80,"path":"/index.html",
+                 "headers":{"Accept":["text/html"]},"body_b64":""}
+phone -> relay  {"type":"http_response_start","id":"<same>","status":200,
+                 "reason":"OK","headers":{"Content-Type":["text/html"]}}
+phone -> relay  {"type":"http_response_chunk","id":"<same>","data_b64":"..."}
+phone -> relay  {"type":"http_response_end","id":"<same>"}
+```
+
+Rules of the protocol:
+
+- `id` correlates one browser request with its response messages;
+  several requests may be in flight at once.
+- Bodies are base64. Request bodies are sent whole (max 2 MiB);
+  responses stream in 24 KiB chunks (max 32 MiB total).
+- The relay never sends a host. The phone always connects to its
+  configured gateway IP, validates it is a private IPv4 address, and
+  only allows ports 80/443/8080/8443 and origin-form paths.
+- Hop-by-hop headers (`Connection`, `Transfer-Encoding`,
+  `Content-Length`, `Host`, ...) are stripped both ways; `Host` is set
+  to the gateway. Redirects and cookies pass through untouched until
+  Phase 5 rewriting.
+- Failures before a response starts become a synthetic `502` (or `400`
+  for a refused request) so the browser always gets an answer.
+- WebSocket ping/pong every 30 s keeps the mobile-data connection alive.
+
+`tools/mock-relay/mock_relay.py` implements the relay side of this
+protocol for LAN testing without Cloudflare.
+
+## Sessions (Phase 3)
+
+```text
+phone   POST /api/sessions                 -> { code: "123456", token, expiresAt }
+phone   WSS  /phone?code=123456&token=...  (protocol messages above)
+office  GET  /join -> enter code -> POST /api/join
+        sets HttpOnly cookie rl_session=<code>.<join-token>, redirects to /
+office  GET  / and all other paths -> proxied to the router via the phone
+office  POST /api/leave                    -> join token invalidated
+```
+
+- The 6-digit code is only a pairing code. Phone and browser each hold
+  a separate random 32-byte token; the DO stores only SHA-256 hashes.
+- Joining requires the phone to be connected already, and a new join
+  replaces the previous browser token (one office browser at a time).
+- The `rl_session` cookie is stripped before requests reach the router;
+  the router's own cookies pass through.
+- Sessions expire 30 minutes after creation: the DO alarm closes the
+  phone socket and deletes all state. The explicit Allow consent screen
+  and countdown arrive in Phase 4; rate limiting in Phase 6.
+
+## Phases
+
+1. Foundation + local router reachability proof of concept
+2. Reverse HTTP proxy through the phone (relay ↔ phone WebSocket)
+3. **Relay server on Cloudflare Worker + Durable Object, 6-digit code sessions** ← current
+4. Consent flow (Allow), timeout, foreground service, activity log
+5. Router page rewriting (redirects, cookies, absolute URLs, self-signed HTTPS)
+6. Security hardening and rate limiting
+7. Office web panel and release

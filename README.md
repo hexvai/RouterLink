@@ -1,73 +1,104 @@
 # RouterLink
 
-Open-source Android app and relay server that lets ISP support securely open a
-customer's router admin page **through the customer's phone**, with the customer's
-consent. The router does not need internet access.
-
-> **Status: Phase 1 of 7.** Local router reachability proof of concept. The relay,
-> proxy and consent flow are not built yet.
+Open-source Android app and relay server that lets ISP support securely open a customer's router admin page through the customer's phone, with user consent and no router internet needed.
 
 ## How it will work
 
+```text
+Router (LAN web UI) <-WiFi-> Phone app <-mobile data WebSocket-> Relay server
+(Cloudflare Worker + Durable Object) <-> Office browser
 ```
-Router (LAN web UI) <-WiFi-> Phone app <-mobile data WebSocket-> Relay server <-> Office browser
-```
 
-1. The phone is connected to the router's WiFi (even if that WiFi has no internet).
-2. The phone reaches the relay server over mobile data.
-3. Support gets a 6-digit code, the customer taps **Allow**, and support opens the
-   router's web panel from an office browser.
+The phone is connected to the router's Wi-Fi (the router may have **no
+internet**) and talks to a relay server over mobile data. Support opens the
+router page from an office browser through the relay. Only the router's web
+panel is reachable — nothing else on the phone or the LAN.
 
-Only the router's web panel is reachable. Nothing else on the phone or the home
-network is exposed. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and
+the security rules.
 
-## What Phase 1 does
+## Status
 
-- Detects the WiFi network and its gateway IP, without depending on the default network
-  (works when WiFi has no internet and Android prefers mobile data).
-- Sends one HTTP GET to the router through the WiFi network and shows the status code,
-  page title and response time.
-- Refuses anything that is not a private IPv4 address (10.x, 172.16-31.x, 192.168.x),
-  on the first request and on every redirect.
+**Phase 3 — Cloudflare relay server with 6-digit code sessions.**
+
+The app currently:
+
+- Finds the Wi-Fi network explicitly (even when that Wi-Fi has no internet
+  and Android prefers mobile data as the default network).
+- Detects the Wi-Fi default gateway IP from the network's routes.
+- Lets you override the gateway IP (private IPv4 addresses only).
+- Probes `http://<gateway>/` over Wi-Fi and shows the HTTP status code,
+  page title, final URL and response time — or a readable error.
+- Refuses any host that is not a private IPv4 address
+  (10.x, 172.16–31.x, 192.168.x), including redirect targets.
+- Connects to a relay over WebSocket (`ws://`/`wss://`, hand-written
+  RFC 6455 client, no extra dependency) and reverse-proxies HTTP
+  requests from the relay to the router over Wi-Fi: methods, headers,
+  request bodies and streamed responses, several requests in parallel.
+  The relay can never choose the target host — it is always the
+  detected/entered gateway on a whitelisted web port.
+
+The relay server lives in `server/` (Cloudflare Worker + Durable
+Object, works on the Workers Free plan). Deploy it with Wrangler —
+see `server/README.md` (the dashboard alone cannot create the
+Durable Object namespace the first time). Then:
+
+1. Customer enters the relay URL (`https://routerlink-relay.<you>.workers.dev`)
+   in the app and taps **Get code & connect**.
+2. The app shows a 6-digit code; the customer reads it to support.
+3. Support opens the relay URL in a browser, enters the code, and the
+   router admin page loads through the customer's phone.
+4. The session expires after 30 minutes.
+
+A Python mock relay (`tools/mock-relay/`) is still included for LAN
+testing without Cloudflare. The proxy runs while the app is open; the
+consent Allow screen and foreground service arrive in Phase 4.
+
+Field fixes already included: router gzip pages are decompressed on
+the phone (even when the router sends no `Content-Encoding` header),
+the app auto-reconnects with the same session code after a drop, the
+browser waiting page reloads itself when the phone reconnects,
+opening the relay URL in a browser always asks for a fresh PIN, and
+requests reach the router with the phone's own identity (phone
+User-Agent, local Referer/Origin, no relay/forwarding headers), so
+the router sees what looks like the customer browsing locally.
 
 ## Build and run
 
-Requirements: Android Studio (Koala or newer) with JDK 17, Android SDK 35.
+Requirements: Android Studio (or JDK 17 + Android SDK 35) and a phone or
+emulator running Android 10 (API 29) or newer.
 
-1. Open the project root in Android Studio and let Gradle sync.
-2. Run the `app` configuration on a physical phone (an emulator cannot join a real router's WiFi).
+```bash
+git clone https://github.com/hexvai/RouterLink.git
+cd RouterLink
+./gradlew :app:assembleDebug
+```
 
-Or from the command line: `./gradlew assembleDebug`
+Install `app/build/outputs/apk/debug/app-debug.apk` on the phone, connect
+the phone to the router's Wi-Fi, open RouterLink and tap **Test router**.
 
-Project facts: Java only, minSdk 29, targetSdk 35, package `com.routerlink.app`,
-dependencies are only AppCompat and Material.
-
-## Testing on a phone
-
-1. Connect to a router's WiFi. Open the app: WiFi and gateway should show up.
-2. Tap **Test router**: expect status `200` (or `401`/`302` chain) and the page title.
-3. Repeat on a router **with no internet** (WAN unplugged) while mobile data is on.
-   This is the important case: the test must still work.
-4. Android may ask "Stay connected?" for a WiFi without internet. Choose yes.
+> Tip: test once with a router that has internet and once with the
+> router's internet disconnected. Both should work — the probe is bound to
+> the Wi-Fi network, so mobile data being the default network does not
+> matter.
 
 ## Roadmap
 
-| Phase | Scope |
-|---|---|
-| 1 | Foundation and local router reachability proof of concept (this) |
-| 2 | Reverse HTTP proxy through the phone (relay <-> phone WebSocket) |
-| 3 | Relay server on Cloudflare Worker + Durable Object, 6-digit code sessions |
-| 4 | Consent flow (Allow), timeout, foreground service, activity log |
-| 5 | Router page rewriting (redirects, cookies, absolute URLs, self-signed HTTPS) |
-| 6 | Security hardening and rate limiting |
-| 7 | Office web panel and release |
+1. Foundation + local router reachability proof of concept
+2. Reverse HTTP proxy through the phone (relay ↔ phone WebSocket)
+3. **Relay server on Cloudflare Worker + Durable Object, 6-digit code sessions** ← current
+4. Consent flow (Allow), timeout, foreground service, activity log
+5. Router page rewriting (redirects, cookies, absolute URLs, self-signed HTTPS)
+6. Security hardening and rate limiting
+7. Office web panel and release
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep the app Java-only, avoid new
-dependencies unless needed, and keep the security rules in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) intact.
+Issues and pull requests are welcome. Please keep changes small and scoped
+to one phase at a time, use Java (no Kotlin), and avoid new dependencies
+unless they are truly necessary. Security-sensitive changes should explain
+how the rules in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) still hold.
 
 ## License
 
-See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).

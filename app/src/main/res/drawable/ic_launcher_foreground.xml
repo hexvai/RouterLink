@@ -1,23 +1,25 @@
-<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Simple WiFi arcs and dot, kept inside the adaptive icon safe zone. -->
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="5"
-        android:strokeLineCap="round"
-        android:pathData="M34,50 A28,28 0 0 1 74,50" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="5"
-        android:strokeLineCap="round"
-        android:pathData="M42,59 A17,17 0 0 1 66,59" />
+    <!-- Simple router glyph: box plus two antennae. -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,70m-4,0a4,4 0 1,1 8,0a4,4 0 1,1 -8,0" />
+        android:pathData="M38,30 L34,18 L38,16 L42,28 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M66,28 L70,16 L74,18 L70,30 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M28,44 h52 a6,6 0 0 1 6,6 v18 a6,6 0 0 1 -6,6 h-52 a6,6 0 0 1 -6,-6 v-18 a6,6 0 0 1 6,-6 z" />
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M34,59 a4,4 0 1 0 0.001,0 z" />
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M48,59 a4,4 0 1 0 0.001,0 z" />
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M62,57 h14 v4 h-14 z" />
 </vector>

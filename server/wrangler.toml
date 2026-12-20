@@ -1,0 +1,13 @@
+name = "routerlink-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# One Durable Object instance per session code. SQLite-backed storage
+# works on the Workers Free plan.
+[[durable_objects.bindings]]
+name = "SESSIONS"
+class_name = "RelaySession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelaySession"]

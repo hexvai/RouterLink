@@ -10,229 +10,251 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import javax.net.ssl.SSLException;
-
 /**
- * Sends one HTTP GET to the router's web panel through the given WiFi {@link Network}.
+ * Phase 1 reachability probe: one HTTP GET to {@code http://<gateway>/}
+ * over the Wi-Fi network.
  *
- * <p>Safety rules enforced on the first request and on every redirect hop:
+ * <p>Safety rules enforced here, before any socket is opened:
  * <ul>
- *   <li>host must be a private IPv4 literal (10.x, 172.16-31.x, 192.168.x)</li>
- *   <li>scheme must be http or https</li>
- *   <li>port must be one of 80, 443, 8080, 8443</li>
+ *   <li>The host must be a private IPv4 address (see {@link PrivateIp}).
+ *       Public IPs and hostnames are refused, including in redirects.</li>
+ *   <li>Only web ports 80, 443, 8080 and 8443 are allowed.</li>
+ *   <li>At most {@value #MAX_REDIRECTS} redirects are followed.</li>
  * </ul>
+ *
+ * <p>Call {@link #probe} from a background thread; it blocks on network I/O.
  */
 public final class RouterProbe {
 
+    public static final int MAX_REDIRECTS = 3;
     private static final int TIMEOUT_MS = 5000;
-    private static final int MAX_REDIRECTS = 3;
     private static final int MAX_BODY_BYTES = 64 * 1024;
-    private static final int MAX_TITLE_CHARS = 120;
-    private static final Pattern TITLE_PATTERN =
-            Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-    private static final Pattern CHARSET_PATTERN =
-            Pattern.compile("charset=([\\w\\-]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TITLE_PATTERN = Pattern.compile(
+            "<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
-    /** Outcome of a probe. {@code reachable} is true for any HTTP response, including 401. */
+    /** Outcome of a probe. Exactly one of the two shapes is used. */
     public static final class Result {
-        public final boolean reachable;
-        public final int status;
+        /** True when an HTTP response was received (any status code). */
+        public final boolean success;
+        /** HTTP status code, or -1 when no response was received. */
+        public final int statusCode;
+        /** URL of the final response after redirects, or null on error. */
         public final String finalUrl;
+        /** Text of the page {@code <title>}, or null when absent/on error. */
         public final String title;
-        public final long timeMs;
-        public final String note;
+        /** How many redirects were followed. */
+        public final int redirectCount;
+        /** Total time for the whole probe, in milliseconds. */
+        public final long elapsedMs;
+        /** Readable error message, or null on success. */
         public final String error;
 
-        private Result(boolean reachable, int status, String finalUrl, String title,
-                       long timeMs, String note, String error) {
-            this.reachable = reachable;
-            this.status = status;
+        private Result(boolean success, int statusCode, String finalUrl, String title,
+                       int redirectCount, long elapsedMs, String error) {
+            this.success = success;
+            this.statusCode = statusCode;
             this.finalUrl = finalUrl;
             this.title = title;
-            this.timeMs = timeMs;
-            this.note = note;
+            this.redirectCount = redirectCount;
+            this.elapsedMs = elapsedMs;
             this.error = error;
         }
 
-        static Result success(int status, String finalUrl, String title, long timeMs, String note) {
-            return new Result(true, status, finalUrl, title, timeMs, note, null);
+        static Result ok(int statusCode, String finalUrl, String title,
+                         int redirectCount, long elapsedMs) {
+            return new Result(true, statusCode, finalUrl, title, redirectCount, elapsedMs, null);
         }
 
-        static Result failure(String error, long timeMs) {
-            return new Result(false, 0, null, null, timeMs, null, error);
+        static Result error(String error, int redirectCount, long elapsedMs) {
+            return new Result(false, -1, null, null, redirectCount, elapsedMs, error);
         }
     }
 
-    public interface Callback {
-        /** Called on a background thread. */
-        void onResult(Result result);
+    private RouterProbe() {
     }
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    /**
+     * Probes {@code http://<gatewayIp>/} through the given Wi-Fi network.
+     *
+     * @param wifiNetwork network from {@link NetworkHelper}; must not be
+     *                    null, so the request can never leak onto mobile data
+     * @param gatewayIp   private IPv4 address of the router
+     */
+    public static Result probe(Network wifiNetwork, String gatewayIp) {
+        long startMs = System.currentTimeMillis();
 
-    public void probe(final Network network, final String host, final Callback callback) {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                callback.onResult(probeBlocking(network, host));
-            }
-        });
-    }
-
-    public void shutdown() {
-        executor.shutdownNow();
-    }
-
-    /** Blocking version, must not be called on the main thread. */
-    public static Result probeBlocking(Network network, String host) {
-        long start = System.nanoTime();
-        if (!IpUtils.isPrivateIpv4(host)) {
-            return Result.failure("Refused: " + host + " is not a private IPv4 address.", 0);
+        if (!PrivateIp.isPrivateIpv4(gatewayIp)) {
+            return Result.error(
+                    "Refused: \"" + gatewayIp + "\" is not a private IPv4 address "
+                            + "(10.x, 172.16–31.x, 192.168.x).",
+                    0, elapsed(startMs));
+        }
+        if (wifiNetwork == null) {
+            return Result.error(
+                    "No Wi-Fi network. Connect the phone to the router's Wi-Fi first.",
+                    0, elapsed(startMs));
         }
 
-        String current = "http://" + host + "/";
-        int lastStatus = 0;
+        String urlText = "http://" + gatewayIp.trim() + "/";
+        int redirects = 0;
         try {
-            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-                URL url = new URL(current);
-                String problem = checkUrl(url);
-                if (problem != null) {
-                    return Result.failure(problem, elapsedMs(start));
+            while (true) {
+                URL url = new URL(urlText);
+                String refusal = checkUrlAllowed(url);
+                if (refusal != null) {
+                    return Result.error(refusal, redirects, elapsed(startMs));
                 }
 
-                HttpURLConnection conn = (HttpURLConnection) network.openConnection(url);
+                HttpURLConnection connection =
+                        (HttpURLConnection) wifiNetwork.openConnection(url);
                 try {
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(TIMEOUT_MS);
-                    conn.setReadTimeout(TIMEOUT_MS);
-                    conn.setRequestMethod("GET");
-                    conn.setRequestProperty("User-Agent", "RouterLink/0.1");
-                    conn.setRequestProperty("Accept", "text/html,*/*;q=0.8");
+                    connection.setConnectTimeout(TIMEOUT_MS);
+                    connection.setReadTimeout(TIMEOUT_MS);
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setRequestMethod("GET");
+                    connection.setRequestProperty("User-Agent", "RouterLink/0.1 (Phase 1 probe)");
+                    connection.setRequestProperty("Accept", "text/html,*/*");
 
-                    int code = conn.getResponseCode();
-                    lastStatus = code;
+                    int status = connection.getResponseCode();
 
-                    if (code >= 300 && code < 400) {
-                        String location = conn.getHeaderField("Location");
-                        if (location == null || location.isEmpty()) {
-                            return Result.success(code, current, null, elapsedMs(start),
-                                    "Redirect without a Location header.");
+                    if (isRedirect(status)) {
+                        String location = connection.getHeaderField("Location");
+                        if (location == null || location.trim().isEmpty()) {
+                            return Result.ok(status, urlText, null, redirects, elapsed(startMs));
                         }
-                        if (hop == MAX_REDIRECTS) {
-                            return Result.success(code, current, null, elapsedMs(start),
-                                    "Stopped after " + MAX_REDIRECTS + " redirects.");
+                        if (redirects >= MAX_REDIRECTS) {
+                            return Result.error(
+                                    "Too many redirects (more than " + MAX_REDIRECTS
+                                            + "). Last URL: " + urlText,
+                                    redirects, elapsed(startMs));
                         }
-                        current = new URL(url, location).toString();
+                        // Resolve relative redirects against the current URL.
+                        urlText = new URL(url, location.trim()).toString();
+                        redirects++;
                         continue;
                     }
 
-                    String title = extractTitle(readBody(conn));
-                    String note = null;
-                    if (code == 401) {
-                        note = "Router asks for a login (HTTP authentication). This is expected.";
-                    }
-                    return Result.success(code, current, title, elapsedMs(start), note);
+                    String body = readBody(connection, status);
+                    String title = extractTitle(body);
+                    return Result.ok(status, urlText, title, redirects, elapsed(startMs));
                 } finally {
-                    conn.disconnect();
+                    connection.disconnect();
                 }
             }
-            // Unreachable: the loop always returns, but keeps the compiler satisfied.
-            return Result.failure("Too many redirects.", elapsedMs(start));
-        } catch (SSLException e) {
-            if (lastStatus != 0) {
-                return Result.success(lastStatus, current, null, elapsedMs(start),
-                        "Router redirects to HTTPS, but its certificate is not trusted by "
-                                + "Android. Self-signed certificates are handled in Phase 5.");
-            }
-            return Result.failure("TLS error: " + e.getMessage(), elapsedMs(start));
         } catch (SocketTimeoutException e) {
-            return Result.failure("Timed out after " + (TIMEOUT_MS / 1000) + " s. "
-                    + "The router did not answer at " + host + ".", elapsedMs(start));
+            return Result.error(
+                    "Timed out after " + (TIMEOUT_MS / 1000) + "s waiting for " + urlText
+                            + ". Is this the router's IP, and is the phone on its Wi-Fi?",
+                    redirects, elapsed(startMs));
         } catch (IOException e) {
-            String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            return Result.failure("Connection failed: " + msg, elapsedMs(start));
+            String detail = e.getMessage();
+            return Result.error(
+                    "Could not reach " + urlText
+                            + (detail != null ? " (" + detail + ")" : "")
+                            + ". Check the Wi-Fi connection and gateway IP.",
+                    redirects, elapsed(startMs));
         }
     }
 
-    /** Returns a refusal message, or null when the URL is allowed. */
-    static String checkUrl(URL url) {
-        String protocol = url.getProtocol();
-        if (!"http".equals(protocol) && !"https".equals(protocol)) {
-            return "Refused: scheme " + protocol + " is not allowed.";
+    /** Returns a refusal message when the URL is not allowed, else null. */
+    private static String checkUrlAllowed(URL url) {
+        String scheme = url.getProtocol().toLowerCase(Locale.ROOT);
+        if (!scheme.equals("http") && !scheme.equals("https")) {
+            return "Refused: only http/https URLs are allowed, not \"" + scheme + "\".";
         }
-        if (!IpUtils.isPrivateIpv4(url.getHost())) {
-            return "Refused: " + url.getHost() + " is not a private IPv4 address.";
+        String host = url.getHost();
+        if (!PrivateIp.isPrivateIpv4(host)) {
+            return "Refused: host \"" + host + "\" is not a private IPv4 address "
+                    + "(10.x, 172.16–31.x, 192.168.x).";
         }
         int port = url.getPort() != -1 ? url.getPort() : url.getDefaultPort();
         if (port != 80 && port != 443 && port != 8080 && port != 8443) {
-            return "Refused: port " + port + " is not allowed.";
+            return "Refused: port " + port + " is not a whitelisted web port "
+                    + "(80, 443, 8080, 8443).";
         }
         return null;
     }
 
-    private static String readBody(HttpURLConnection conn) throws IOException {
-        InputStream in = conn.getResponseCode() >= 400 ? conn.getErrorStream() : conn.getInputStream();
-        if (in == null) {
-            return "";
-        }
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try {
-            byte[] buf = new byte[4096];
-            int n;
-            while (out.size() < MAX_BODY_BYTES && (n = in.read(buf)) != -1) {
-                out.write(buf, 0, n);
-            }
-        } finally {
-            in.close();
-        }
-        return new String(out.toByteArray(), charsetOf(conn.getContentType()));
+    private static boolean isRedirect(int status) {
+        return status == 301 || status == 302 || status == 303
+                || status == 307 || status == 308;
     }
 
-    private static Charset charsetOf(String contentType) {
-        if (contentType != null) {
-            Matcher m = CHARSET_PATTERN.matcher(contentType);
-            if (m.find()) {
+    /** Reads up to {@value #MAX_BODY_BYTES} bytes; enough for the title. */
+    private static String readBody(HttpURLConnection connection, int status) {
+        InputStream stream = null;
+        try {
+            stream = status >= 400 ? connection.getErrorStream()
+                    : connection.getInputStream();
+            if (stream == null) {
+                return "";
+            }
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            int read;
+            while (buffer.size() < MAX_BODY_BYTES
+                    && (read = stream.read(chunk)) != -1) {
+                buffer.write(chunk, 0, Math.min(read, MAX_BODY_BYTES - buffer.size()));
+            }
+            return new String(buffer.toByteArray(), charsetOf(connection));
+        } catch (IOException e) {
+            // A body we cannot read should not hide the status code.
+            return "";
+        } finally {
+            if (stream != null) {
                 try {
-                    return Charset.forName(m.group(1));
-                } catch (IllegalArgumentException ignored) {
-                    // Unknown charset name: fall through to UTF-8.
+                    stream.close();
+                } catch (IOException ignored) {
+                    // Nothing useful to do while closing.
+                }
+            }
+        }
+    }
+
+    private static Charset charsetOf(HttpURLConnection connection) {
+        String contentType = connection.getContentType();
+        if (contentType != null) {
+            for (String part : contentType.split(";")) {
+                String trimmed = part.trim();
+                if (trimmed.toLowerCase(Locale.ROOT).startsWith("charset=")) {
+                    try {
+                        return Charset.forName(trimmed.substring("charset=".length()).trim());
+                    } catch (Exception ignored) {
+                        break;
+                    }
                 }
             }
         }
         return StandardCharsets.UTF_8;
     }
 
+    /** Extracts and cleans the {@code <title>} text, or returns null. */
     static String extractTitle(String html) {
-        if (html == null) {
+        if (html == null || html.isEmpty()) {
             return null;
         }
-        Matcher m = TITLE_PATTERN.matcher(html);
-        if (!m.find()) {
+        Matcher matcher = TITLE_PATTERN.matcher(html);
+        if (!matcher.find()) {
             return null;
         }
-        String title = m.group(1)
+        String title = matcher.group(1)
+                .replaceAll("<[^>]+>", " ")
                 .replace("&amp;", "&")
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&quot;", "\"")
                 .replace("&#39;", "'")
+                .replace("&nbsp;", " ")
                 .replaceAll("\\s+", " ")
                 .trim();
-        if (title.isEmpty()) {
-            return null;
-        }
-        if (title.length() > MAX_TITLE_CHARS) {
-            title = title.substring(0, MAX_TITLE_CHARS) + "…";
-        }
-        return title;
+        return title.isEmpty() ? null : title;
     }
 
-    private static long elapsedMs(long startNanos) {
-        return (System.nanoTime() - startNanos) / 1_000_000L;
+    private static long elapsed(long startMs) {
+        return System.currentTimeMillis() - startMs;
     }
 }

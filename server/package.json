@@ -1,0 +1,1 @@
+{"description":"RouterLink relay server: Cloudflare Worker + Durable Object","devDependencies":{"wrangler":"^4.0.0"},"name":"routerlink-relay","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev"},"version":"0.3.0"}

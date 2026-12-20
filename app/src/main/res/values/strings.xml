@@ -1,35 +1,19 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RouterLink</string>
-    <string name="subtitle">Phase 1: router reachability test</string>
-
-    <string name="section_wifi">WiFi</string>
-    <string name="section_gateway">Gateway</string>
-    <string name="section_result">Result</string>
-
-    <string name="wifi_not_connected">Not connected to WiFi</string>
-    <string name="wifi_connected_internet">Connected, internet available</string>
-    <string name="wifi_connected_no_internet">Connected, no internet</string>
-    <string name="gateway_unknown">Not detected</string>
-
-    <string name="gateway_override_hint">Gateway override (optional)</string>
-    <string name="gateway_override_helper">Leave empty to use the detected gateway</string>
-    <string name="error_invalid_ip">Enter a private IPv4 address (10.x, 172.16-31.x, 192.168.x)</string>
-
-    <string name="button_test">Test router</string>
-    <string name="button_testing">Testing…</string>
-
-    <string name="result_empty">No test run yet</string>
-    <string name="result_ok">Router reachable</string>
-    <string name="result_failed">Test failed</string>
-    <string name="result_status">Status: %1$d</string>
-    <string name="result_title">Title: %1$s</string>
-    <string name="result_title_none">(no title)</string>
-    <string name="result_final_url">URL: %1$s</string>
-    <string name="result_time">Time: %1$d ms</string>
-    <string name="result_note">Note: %1$s</string>
-    <string name="result_error">Error: %1$s</string>
-
-    <string name="err_no_wifi">Not connected to a WiFi network. Connect to the router WiFi first.</string>
-    <string name="err_no_gateway">Could not detect the gateway. Enter it manually.</string>
+    <string name="phase_label">Phase 3 — Cloudflare relay + 6-digit code</string>
+    <string name="relay_label">Relay server</string>
+    <string name="relay_url_hint">Relay server URL</string>
+    <string name="relay_url_helper">e.g. https://routerlink-relay.your-name.workers.dev (ws:// mock relay also works)</string>
+    <string name="connect_relay">Get code &amp; connect</string>
+    <string name="disconnect_relay">Disconnect</string>
+    <string name="proxy_status_placeholder">Not connected. The proxy runs only while the app is open.</string>
+    <string name="proxy_log_label">Proxy activity</string>
+    <string name="wifi_status_label">Wi-Fi</string>
+    <string name="gateway_label">Router IP (auto-detected gateway)</string>
+    <string name="gateway_override_hint">Gateway IP override (optional)</string>
+    <string name="gateway_override_helper">Private IPv4 only, e.g. 192.168.1.1</string>
+    <string name="test_router">Test router</string>
+    <string name="result_label">Result</string>
+    <string name="result_placeholder">Tap “Test router” to open http://&lt;gateway&gt;/ over Wi-Fi.</string>
+    <string name="session_code_label">Session code — read this to support</string>
 </resources>
