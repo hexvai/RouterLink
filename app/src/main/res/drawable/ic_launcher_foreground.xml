@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Simple WiFi arcs and dot, kept inside the adaptive icon safe zone. -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M34,50 A28,28 0 0 1 74,50" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M42,59 A17,17 0 0 1 66,59" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,70m-4,0a4,4 0 1,1 8,0a4,4 0 1,1 -8,0" />
+</vector>

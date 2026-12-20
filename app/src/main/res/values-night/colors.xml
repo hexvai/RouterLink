@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="rl_primary">#4CDADA</color>
+    <color name="rl_on_primary">#003737</color>
+    <color name="ic_launcher_background">#003737</color>
+</resources>

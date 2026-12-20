@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RouterLink</string>
+    <string name="subtitle">Phase 1: router reachability test</string>
+
+    <string name="section_wifi">WiFi</string>
+    <string name="section_gateway">Gateway</string>
+    <string name="section_result">Result</string>
+
+    <string name="wifi_not_connected">Not connected to WiFi</string>
+    <string name="wifi_connected_internet">Connected, internet available</string>
+    <string name="wifi_connected_no_internet">Connected, no internet</string>
+    <string name="gateway_unknown">Not detected</string>
+
+    <string name="gateway_override_hint">Gateway override (optional)</string>
+    <string name="gateway_override_helper">Leave empty to use the detected gateway</string>
+    <string name="error_invalid_ip">Enter a private IPv4 address (10.x, 172.16-31.x, 192.168.x)</string>
+
+    <string name="button_test">Test router</string>
+    <string name="button_testing">Testing…</string>
+
+    <string name="result_empty">No test run yet</string>
+    <string name="result_ok">Router reachable</string>
+    <string name="result_failed">Test failed</string>
+    <string name="result_status">Status: %1$d</string>
+    <string name="result_title">Title: %1$s</string>
+    <string name="result_title_none">(no title)</string>
+    <string name="result_final_url">URL: %1$s</string>
+    <string name="result_time">Time: %1$d ms</string>
+    <string name="result_note">Note: %1$s</string>
+    <string name="result_error">Error: %1$s</string>
+
+    <string name="err_no_wifi">Not connected to a WiFi network. Connect to the router WiFi first.</string>
+    <string name="err_no_gateway">Could not detect the gateway. Enter it manually.</string>
+</resources>
