@@ -4,9 +4,9 @@
 //! Example:
 //!   routerlink-helper https://routerlink-relay.example.workers.dev 123456
 //!
-//! Then start Chrome with:
-//!   chrome --proxy-server="socks5://127.0.0.1:1080"
-//! and open the router's real IP, e.g. http://192.168.0.1/
+//! Then open the router page in a separate Chrome profile (an
+//! already-running Chrome ignores --proxy-server):
+//!   chrome --user-data-dir=%TEMP%\rl --proxy-server=socks5://127.0.0.1:1080 http://192.168.0.1/
 //!
 //! The helper joins the RouterLink session with the PIN, waits for the
 //! customer to tap Allow on the phone, then multiplexes SOCKS5 TCP
@@ -216,9 +216,17 @@ async fn main() {
         .await
         .unwrap_or_else(|e| fatal(&format!("cannot listen on 127.0.0.1:{socks_port}: {e}")));
     println!("SOCKS5 proxy ready on 127.0.0.1:{socks_port}");
-    println!("Start Chrome with:  chrome --proxy-server=\"socks5://127.0.0.1:{socks_port}\"");
-    println!("Then open the router page:  http://{gateway}/  (Ctrl+C to stop)");
     println!("Only {gateway} is allowed through this tunnel.");
+    println!();
+    println!("Open the router page with this command (separate Chrome");
+    println!("profile, so an already-running Chrome cannot ignore the");
+    println!("proxy flag):");
+    println!();
+    println!(
+        "  chrome --user-data-dir=%TEMP%\\rl --proxy-server=socks5://127.0.0.1:{socks_port} http://{gateway}/"
+    );
+    println!();
+    println!("Ctrl+C to stop.");
 
     loop {
         match listener.accept().await {
