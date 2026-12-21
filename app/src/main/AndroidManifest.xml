@@ -45,6 +45,11 @@
             android:exported="true" />
 
         <service
+            android:name=".SpeedMeterService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name=".TunnelService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

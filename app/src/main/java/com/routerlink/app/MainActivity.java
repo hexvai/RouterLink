@@ -148,12 +148,66 @@ public class MainActivity extends AppCompatActivity {
         pulseOnlinePill();
         testButton.setOnClickListener(v -> runProbe());
         connectButton.setOnClickListener(v -> toggleRelay());
+        findViewById(R.id.speedMeterToggle)
+                .setOnClickListener(v -> toggleSpeedMeter());
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         refreshWifiState();
+        speedPrevBytes = null;
+        speedHandler.removeCallbacks(speedTick);
+        speedHandler.post(speedTick);
+        updateSpeedMeterToggle();
+    }
+
+    @Override
+    protected void onPause() {
+        speedHandler.removeCallbacks(speedTick);
+        super.onPause();
+    }
+
+    private void updateLiveSpeedMeter() {
+        long[] now = SpeedMeterService.totalBytes();
+        long nowMs = System.currentTimeMillis();
+        long[] rates = SpeedMeterService.currentRates(
+                speedPrevBytes, now, nowMs - speedPrevMs);
+        speedPrevBytes = now;
+        speedPrevMs = nowMs;
+        if (rates == null) {
+            return;
+        }
+        ((TextView) findViewById(R.id.liveDownText))
+                .setText(SpeedMeterService.formatRate(rates[0]));
+        ((TextView) findViewById(R.id.liveUpText))
+                .setText(SpeedMeterService.formatRate(rates[1]));
+    }
+
+    private void updateSpeedMeterToggle() {
+        ((MaterialButton) findViewById(R.id.speedMeterToggle)).setText(
+                SpeedMeterService.isRunning(this)
+                        ? "Notification: On" : "Notification: Off");
+    }
+
+    private void toggleSpeedMeter() {
+        if (SpeedMeterService.isRunning(this)) {
+            startService(new android.content.Intent(
+                    this, SpeedMeterService.class)
+                    .setAction(SpeedMeterService.ACTION_STOP));
+        } else {
+            if (android.os.Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(
+                            android.Manifest.permission.POST_NOTIFICATIONS)
+                            != android.content.pm.PackageManager
+                                    .PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        android.Manifest.permission.POST_NOTIFICATIONS}, 7);
+            }
+            startForegroundService(new android.content.Intent(
+                    this, SpeedMeterService.class));
+        }
+        speedHandler.postDelayed(this::updateSpeedMeterToggle, 300);
     }
 
     @Override
@@ -702,7 +756,7 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     reconnectAttempt = 0;
-                    relayClient.sendText(ReverseProxy.helloMessage("0.5.9"));
+                    relayClient.sendText(ReverseProxy.helloMessage("0.6.0"));
                     runOnUiThread(() -> {
                         relayConnecting = false;
                         connectButton.setText(R.string.disconnect_relay);
@@ -1114,6 +1168,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private int openToolIndex = -1;
+    private long[] speedPrevBytes;
+    private long speedPrevMs;
+    private final android.os.Handler speedHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable speedTick = new Runnable() {
+        @Override
+        public void run() {
+            updateLiveSpeedMeter();
+            speedHandler.postDelayed(this, 1000);
+        }
+    };
     private final String[] toolTitles = {"DNS Checker", "Wi-Fi Analyzer",
             "Network Diagnostics", "Live Internet Speed", "Wi-Fi Monitor",
             "Connected Devices", "Report to ISP"};
