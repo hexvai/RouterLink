@@ -59,8 +59,16 @@ public final class WebSocketClient {
     private static final int OP_PING = 0x9;
     private static final int OP_PONG = 0xA;
 
+    /** Creates a connected socket; lets the caller bind the
+     *  connection (and its DNS) to a specific network. */
+    public interface SocketFactory {
+        Socket createConnected(String host, int port, int timeoutMs)
+                throws IOException;
+    }
+
     private final URI uri;
     private final Listener listener;
+    private final SocketFactory socketFactory;
     private final SecureRandom random = new SecureRandom();
     private final Object writeLock = new Object();
 
@@ -72,6 +80,12 @@ public final class WebSocketClient {
     private Thread pingThread;
 
     public WebSocketClient(String url, Listener listener) {
+        this(url, listener, null);
+    }
+
+    public WebSocketClient(String url, Listener listener,
+                           SocketFactory socketFactory) {
+        this.socketFactory = socketFactory;
         this.uri = URI.create(url.trim());
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (!scheme.equals("ws") && !scheme.equals("wss")) {
@@ -92,10 +106,17 @@ public final class WebSocketClient {
         boolean secure = "wss".equalsIgnoreCase(uri.getScheme());
         int port = uri.getPort() != -1 ? uri.getPort() : (secure ? 443 : 80);
 
-        Socket raw = new Socket();
+        Socket raw;
+        if (socketFactory != null) {
+            raw = socketFactory.createConnected(
+                    uri.getHost(), port, CONNECT_TIMEOUT_MS);
+        } else {
+            raw = new Socket();
+            raw.connect(new InetSocketAddress(uri.getHost(), port),
+                    CONNECT_TIMEOUT_MS);
+        }
         raw.setTcpNoDelay(true);
         raw.setKeepAlive(true);
-        raw.connect(new InetSocketAddress(uri.getHost(), port), CONNECT_TIMEOUT_MS);
 
         Socket connected = raw;
         if (secure) {

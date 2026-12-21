@@ -71,6 +71,31 @@ public final class NetworkHelper {
     private NetworkHelper() {
     }
 
+    /**
+     * The mobile-data (cellular) network, or null when unavailable.
+     * The relay connection must use this explicitly: when the router
+     * Wi-Fi has no internet and the user taps "stay connected",
+     * Android may route the default network over that Wi-Fi and the
+     * relay would be unreachable.
+     */
+    public static Network getCellularNetwork(Context context) {
+        ConnectivityManager cm = (ConnectivityManager)
+                context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return null;
+        }
+        for (Network network : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            if (caps != null
+                    && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return network;
+            }
+        }
+        return null;
+    }
+
     /** Returns the current Wi-Fi state; never returns null. */
     @SuppressWarnings("deprecation") // getAllNetworks: simplest way to list Wi-Fi explicitly.
     public static WifiState getWifiState(Context context) {

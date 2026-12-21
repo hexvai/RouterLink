@@ -594,9 +594,13 @@ public class MainActivity extends AppCompatActivity {
 
     /** POST {base}/api/sessions on the default network. Blocking. */
     private org.json.JSONObject createRelaySession(String base) throws Exception {
+        java.net.URL url = new java.net.URL(base + "/api/sessions");
+        android.net.Network cellular =
+                NetworkHelper.getCellularNetwork(this);
         java.net.HttpURLConnection connection =
-                (java.net.HttpURLConnection) new java.net.URL(base + "/api/sessions")
-                        .openConnection();
+                (java.net.HttpURLConnection) (cellular != null
+                        ? cellular.openConnection(url)
+                        : url.openConnection());
         try {
             connection.setConnectTimeout(10_000);
             connection.setReadTimeout(15_000);
@@ -656,8 +660,41 @@ public class MainActivity extends AppCompatActivity {
                 this::appendProxyLog);
 
         final WebSocketClient[] self = new WebSocketClient[1];
+        // Relay must ride mobile data, never the (possibly
+        // internet-less) router Wi-Fi. Re-evaluated on every
+        // (re)connect so a data switch is picked up.
+        final android.net.Network cellular =
+                NetworkHelper.getCellularNetwork(this);
+        if (cellular != null) {
+            appendProxyLog("Relay bound to mobile data network");
+        } else {
+            appendProxyLog("No mobile data network; relay uses default");
+        }
+        WebSocketClient.SocketFactory relaySockets = cellular == null
+                ? null
+                : (host, port, timeoutMs) -> {
+                    java.net.InetAddress[] addresses =
+                            cellular.getAllByName(host);
+                    java.io.IOException last = null;
+                    for (java.net.InetAddress address : addresses) {
+                        java.net.Socket socket = cellular.getSocketFactory()
+                                .createSocket();
+                        try {
+                            socket.connect(new java.net.InetSocketAddress(
+                                    address, port), timeoutMs);
+                            return socket;
+                        } catch (java.io.IOException e) {
+                            last = e;
+                            try { socket.close(); } catch (java.io.IOException ignored) {}
+                        }
+                    }
+                    throw last != null ? last
+                            : new java.io.IOException("Cannot resolve " + host
+                                    + " on mobile data");
+                };
         try {
-            relayClient = new WebSocketClient(wsUrl, new WebSocketClient.Listener() {
+            relayClient = new WebSocketClient(wsUrl,
+                    new WebSocketClient.Listener() {
                 @Override
                 public void onOpen() {
                     if (generation != relayGeneration
@@ -665,7 +702,7 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     reconnectAttempt = 0;
-                    relayClient.sendText(ReverseProxy.helloMessage("0.5.6"));
+                    relayClient.sendText(ReverseProxy.helloMessage("0.5.7"));
                     runOnUiThread(() -> {
                         relayConnecting = false;
                         connectButton.setText(R.string.disconnect_relay);
@@ -745,7 +782,7 @@ public class MainActivity extends AppCompatActivity {
                         setProxyStatus(reason);
                     });
                 }
-            });
+            }, relaySockets);
             self[0] = relayClient;
         } catch (IllegalArgumentException e) {
             relayConnecting = false;
