@@ -8,6 +8,9 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.Arrays;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,6 +56,9 @@ public final class TcpTunnel {
     private static final int CONNECT_TIMEOUT_MS = 8_000;
     private static final int IDLE_TIMEOUT_MS = 5 * 60_000;
     private static final int MAX_CONNECTIONS = 32;
+    /** Per-connection outbound queue: a slow router must never block
+     *  the WebSocket reader thread (and with it every other tunnel). */
+    private static final int WRITE_QUEUE_CHUNKS = 128;
 
     private static final Set<Integer> ALLOWED_PORTS = new HashSet<>();
 
@@ -180,6 +186,7 @@ public final class TcpTunnel {
         }
         sender.send(frame(FRAME_OPEN_OK, id, null, 0, 0));
         logger.log("Tunnel #" + id + " open -> " + gatewayIp + ":" + port);
+        executor.execute(connection::writeLoop);
         executor.execute(() -> pump(id, socket));
     }
 
@@ -264,7 +271,8 @@ public final class TcpTunnel {
     private final class Connection {
         private final int id;
         private final Socket socket;
-        private final Object writeLock = new Object();
+        private final BlockingQueue<byte[]> writeQueue =
+                new ArrayBlockingQueue<>(WRITE_QUEUE_CHUNKS);
         private volatile boolean closed;
 
         Connection(int id, Socket socket) {
@@ -272,17 +280,36 @@ public final class TcpTunnel {
             this.socket = socket;
         }
 
-        /** Relay DATA -> router socket. */
+        /**
+         * Relay DATA -> queue. Called on the WebSocket reader thread:
+         * never blocks. If this router is too slow to drain its
+         * queue, only this connection is dropped.
+         */
         void write(byte[] data, int offset, int length) {
             if (closed || length == 0) {
                 return;
             }
-            synchronized (writeLock) {
-                try {
-                    OutputStream out = socket.getOutputStream();
-                    out.write(data, offset, length);
+            byte[] chunk = Arrays.copyOfRange(data, offset, offset + length);
+            if (!writeQueue.offer(chunk)) {
+                logger.log("Tunnel #" + id
+                        + " write queue full (slow router), closing it only");
+                closeConnection(id, "slow router, write queue full", true);
+            }
+        }
+
+        /** Queue -> router socket, on this connection's own thread. */
+        void writeLoop() {
+            try {
+                OutputStream out = socket.getOutputStream();
+                while (!closed) {
+                    byte[] chunk = writeQueue.take();
+                    out.write(chunk);
                     out.flush();
-                } catch (IOException e) {
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                if (!closed) {
                     closeConnection(id, "router write failed", true);
                 }
             }
@@ -290,6 +317,7 @@ public final class TcpTunnel {
 
         void close() {
             closed = true;
+            writeQueue.clear();
             closeQuietly(socket);
         }
     }

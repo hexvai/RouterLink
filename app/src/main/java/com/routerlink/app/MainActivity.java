@@ -665,7 +665,7 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     reconnectAttempt = 0;
-                    relayClient.sendText(ReverseProxy.helloMessage("0.5.5"));
+                    relayClient.sendText(ReverseProxy.helloMessage("0.5.6"));
                     runOnUiThread(() -> {
                         relayConnecting = false;
                         connectButton.setText(R.string.disconnect_relay);
