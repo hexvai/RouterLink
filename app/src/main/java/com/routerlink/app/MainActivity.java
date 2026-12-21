@@ -702,7 +702,7 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     reconnectAttempt = 0;
-                    relayClient.sendText(ReverseProxy.helloMessage("0.5.8"));
+                    relayClient.sendText(ReverseProxy.helloMessage("0.5.9"));
                     runOnUiThread(() -> {
                         relayConnecting = false;
                         connectButton.setText(R.string.disconnect_relay);
@@ -1263,14 +1263,14 @@ public class MainActivity extends AppCompatActivity {
             String report = buildIspReport(slow);
             runOnUiThread(() -> {
                 ((TextView) findViewById(R.id.reportResult)).setText(report);
-                String digits = number.replaceAll("[^0-9]", "");
+                String digits = normalizeIspNumber(number);
                 if (!digits.isEmpty()) {
                     // WhatsApp first, SMS fallback.
                     try {
                         android.content.Intent wa =
                                 new android.content.Intent(
                                         android.content.Intent.ACTION_VIEW,
-                                        android.net.Uri.parse("https://wa.me/"
+                                        android.net.Uri.parse("https://wa.me/+"
                                                 + digits + "?text="
                                                 + android.net.Uri.encode(report)));
                         startActivity(wa);
@@ -1288,6 +1288,23 @@ public class MainActivity extends AppCompatActivity {
                     } catch (Exception ignored) {
                     }
                 }
+                // No number saved: open WhatsApp so the user picks
+                // the ISP chat themselves; report text is prefilled.
+                for (String pkg : new String[]{"com.whatsapp",
+                        "com.whatsapp.w4b"}) {
+                    try {
+                        android.content.Intent wa =
+                                new android.content.Intent(
+                                        android.content.Intent.ACTION_SEND);
+                        wa.setType("text/plain");
+                        wa.setPackage(pkg);
+                        wa.putExtra(android.content.Intent.EXTRA_TEXT,
+                                report);
+                        startActivity(wa);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                }
                 android.content.Intent share = new android.content.Intent(
                         android.content.Intent.ACTION_SEND);
                 share.setType("text/plain");
@@ -1296,6 +1313,36 @@ public class MainActivity extends AppCompatActivity {
                         share, "Send report to ISP"));
             });
         });
+    }
+
+    /**
+     * Accepts a local number without country code: 01712345678,
+     * 1712345678, +8801712345678 and 8801712345678 all become
+     * 8801712345678 (Bangladesh). Other country codes typed with
+     * a leading + are kept as-is.
+     */
+    private String normalizeIspNumber(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        boolean hadPlus = raw.trim().startsWith("+");
+        String digits = raw.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) {
+            return "";
+        }
+        if (hadPlus) {
+            return digits;
+        }
+        if (digits.startsWith("880")) {
+            return digits;
+        }
+        if (digits.startsWith("0")) {
+            return "880" + digits.substring(1);
+        }
+        if (digits.length() == 10 && digits.startsWith("1")) {
+            return "880" + digits;
+        }
+        return digits;
     }
 
     private String buildIspReport(boolean slow) {

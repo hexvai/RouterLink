@@ -997,7 +997,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
-                            android:hint="ISP WhatsApp / SMS number (optional)">
+                            android:hint="ISP number e.g. 01712345678 (optional)">
 
                             <com.google.android.material.textfield.TextInputEditText
                                 android:id="@+id/ispNumberInput"
