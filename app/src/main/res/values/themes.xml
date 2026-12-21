@@ -1,4 +1,14 @@
 <resources>
-    <!-- Material 3 DayNight: follows the system light/dark setting. -->
-    <style name="Theme.RouterLink" parent="Theme.Material3.DayNight.NoActionBar" />
+    <style name="Theme.RouterLink" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#8B7CFF</item>
+        <item name="colorOnPrimary">#14101F</item>
+        <item name="colorSurface">#151922</item>
+        <item name="colorOnSurface">#F5F7FA</item>
+        <item name="colorOnSurfaceVariant">#929AAA</item>
+        <item name="colorOutline">#282E3A</item>
+        <item name="android:windowBackground">#0B0D12</item>
+        <item name="android:statusBarColor">#0B0D12</item>
+        <item name="android:navigationBarColor">#0E1118</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
 </resources>

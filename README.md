@@ -19,7 +19,8 @@ the security rules.
 
 ## Status
 
-**Phase 3 — Cloudflare relay server with 6-digit code sessions.**
+**Phase 3 + TCP tunnel — Cloudflare relay, 6-digit PIN sessions,
+transparent SOCKS5 access from desktop Chrome.**
 
 The app currently:
 
@@ -51,8 +52,27 @@ Durable Object namespace the first time). Then:
 4. The session expires after 30 minutes.
 
 A Python mock relay (`tools/mock-relay/`) is still included for LAN
-testing without Cloudflare. The proxy runs while the app is open; the
-consent Allow screen and foreground service arrive in Phase 4.
+testing without Cloudflare.
+
+## TCP tunnel (recommended for router configuration)
+
+The HTTP browser flow above rewrites the router's origin, which some
+routers (TP-Link) reject. The TCP tunnel avoids that entirely:
+
+1. Customer taps **Get code & connect** and reads the PIN out.
+2. Technician runs the Rust SOCKS5 helper (`helper/`):
+   `routerlink-helper https://routerlink-relay.<you>.workers.dev 123456`
+3. Customer taps **Allow** on the phone (explicit consent; Deny or
+   Disconnect ends access immediately). A foreground service keeps
+   the session alive with a Stop action in the notification, and the
+   app shows a session countdown.
+4. Technician opens Chrome with
+   `--proxy-server="socks5://127.0.0.1:1080"` and browses to the
+   router's real IP (`http://192.168.0.1/`). Native HTTP/HTTPS,
+   cookies, CSRF tokens and redirects — nothing is rewritten.
+
+Design and protocol: [docs/TCP_TUNNEL_MIGRATION.md](docs/TCP_TUNNEL_MIGRATION.md).
+Helper build/use: [helper/README.md](helper/README.md).
 
 Field fixes already included: router gzip pages are decompressed on
 the phone (even when the router sends no `Content-Encoding` header),

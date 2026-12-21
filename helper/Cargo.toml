@@ -1,0 +1,18 @@
+[package]
+name = "routerlink-helper"
+version = "0.4.0"
+edition = "2021"
+description = "RouterLink desktop SOCKS5 helper: tunnels Chrome to the customer router through the relay and phone"
+license = "Apache-2.0"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+ureq = { version = "2", features = ["tls", "json"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -7,6 +7,8 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.RouteInfo;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -35,14 +37,30 @@ public final class NetworkHelper {
         public final boolean hasInternetCapability;
         /** True when Android has validated internet on this Wi-Fi. */
         public final boolean internetValidated;
+        /** Wi-Fi signal strength in dBm, or 0 if unknown. */
+        public final int rssiDbm;
+        /** Wi-Fi frequency in MHz, or 0 if unknown. */
+        public final int frequencyMhz;
+        /** Wi-Fi link speed in Mbps, or 0 if unknown. */
+        public final int linkSpeedMbps;
 
         WifiState(Network network, String gatewayIp, String phoneIp,
                   boolean hasInternetCapability, boolean internetValidated) {
+            this(network, gatewayIp, phoneIp, hasInternetCapability,
+                    internetValidated, 0, 0, 0);
+        }
+
+        WifiState(Network network, String gatewayIp, String phoneIp,
+                  boolean hasInternetCapability, boolean internetValidated,
+                  int rssiDbm, int frequencyMhz, int linkSpeedMbps) {
             this.network = network;
             this.gatewayIp = gatewayIp;
             this.phoneIp = phoneIp;
             this.hasInternetCapability = hasInternetCapability;
             this.internetValidated = internetValidated;
+            this.rssiDbm = rssiDbm;
+            this.frequencyMhz = frequencyMhz;
+            this.linkSpeedMbps = linkSpeedMbps;
         }
 
         public boolean isConnected() {
@@ -88,7 +106,21 @@ public final class NetworkHelper {
                 NetworkCapabilities.NET_CAPABILITY_INTERNET);
         boolean validated = wifiCaps.hasCapability(
                 NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-        return new WifiState(wifi, gatewayIp, phoneIp, hasInternet, validated);
+        int rssi = 0;
+        int frequency = 0;
+        int linkSpeed = 0;
+        WifiManager wifiManager = (WifiManager) context.getApplicationContext()
+                .getSystemService(Context.WIFI_SERVICE);
+        if (wifiManager != null) {
+            WifiInfo info = wifiManager.getConnectionInfo();
+            if (info != null) {
+                rssi = info.getRssi();
+                frequency = info.getFrequency();
+                linkSpeed = info.getLinkSpeed();
+            }
+        }
+        return new WifiState(wifi, gatewayIp, phoneIp, hasInternet, validated,
+                rssi, frequency, linkSpeed);
     }
 
     /**

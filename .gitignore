@@ -41,3 +41,7 @@ server/node_modules/
 server/.wrangler/
 server/package-lock.json
 .dev.vars
+
+# Rust helper
+helper/target/
+helper/Cargo.lock

@@ -82,7 +82,7 @@ public final class ReverseProxy {
                 // Stealth: never let the router see the office browser
                 // or the relay. These are replaced below with the
                 // phone's own identity and a local-looking Referer.
-                "referer", "origin", "user-agent", "accept-language",
+                "referer", "origin",
                 "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
                 "x-real-ip", "forwarded", "via"}) {
             HOP_BY_HOP.add(h);
@@ -186,10 +186,20 @@ public final class ReverseProxy {
                 // send a gzip body with no Content-Encoding header at
                 // all, so the gzip magic bytes are sniffed too.
                 PreparedBody prepared = prepareBody(connection, status, method);
+                java.io.InputStream bodyStream = prepared.stream;
+                if (bodyStream != null
+                        && isTextual(connection.getContentType(), path)) {
+                    byte[] raw = readAll(bodyStream, 32 * 1024 * 1024);
+                    if (raw.length <= 8 * 1024 * 1024) {
+                        raw = rewriteBody(raw).getBytes(
+                                java.nio.charset.StandardCharsets.ISO_8859_1);
+                    }
+                    bodyStream = new java.io.ByteArrayInputStream(raw);
+                }
                 sendResponseStart(id, status, reason, connection.getHeaderFields(),
                         prepared.decompressed, path);
                 responseStarted = true;
-                long sent = streamBody(id, prepared.stream);
+                long sent = streamBody(id, bodyStream);
                 sendEnd(id);
                 requestCount.incrementAndGet();
                 logger.log(method + " " + path + " -> " + status
@@ -257,18 +267,19 @@ public final class ReverseProxy {
     }
 
     /**
-     * Makes the request look like the customer's own phone browsing
-     * the router on the LAN: the phone's real User-Agent, a generic
-     * language, and a Referer/Origin pointing at the router itself.
-     * Nothing in the request names the relay or the office browser,
-     * and on the LAN the source IP is the phone's anyway.
+     * Browser-only mode, as native as possible: the real Chrome
+     * User-Agent / Accept-Language / sec-* headers are forwarded
+     * untouched, the LAN source IP is the phone's, Host is the
+     * gateway, and Referer/Origin point at the router itself — the
+     * combination a router expects from a local desktop browser.
+     * Nothing names the relay.
      */
     private void applyPhoneIdentity(HttpURLConnection connection,
                                     String scheme, int port, String path) {
-        if (userAgent != null && !userAgent.isEmpty()) {
+        if (connection.getRequestProperty("User-Agent") == null
+                && userAgent != null && !userAgent.isEmpty()) {
             connection.setRequestProperty("User-Agent", userAgent);
         }
-        connection.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
         String origin = scheme + "://" + gatewayIp
                 + (isDefaultPort(scheme, port) ? "" : ":" + port);
         connection.setRequestProperty("Referer", origin + "/");
@@ -284,8 +295,7 @@ public final class ReverseProxy {
         while (names.hasNext()) {
             String name = names.next();
             String lower = name.toLowerCase(Locale.ROOT);
-            if (HOP_BY_HOP.contains(lower) || lower.startsWith("sec-")
-                    || lower.startsWith("cf-")) {
+            if (HOP_BY_HOP.contains(lower) || lower.startsWith("cf-")) {
                 continue;
             }
             JSONArray values = headers.optJSONArray(name);
@@ -328,6 +338,14 @@ public final class ReverseProxy {
                     // would make the browser try to decode plain bytes.
                     continue;
                 }
+                if (name.equalsIgnoreCase("content-length")
+                        || name.equalsIgnoreCase("content-security-policy")
+                        || name.equalsIgnoreCase("x-frame-options")) {
+                    // Body may be decompressed/rewritten; CSP and frame
+                    // rules written for the router origin break the
+                    // relay origin the browser actually sees.
+                    continue;
+                }
                 if (htmlPath && name.equalsIgnoreCase("content-disposition")) {
                     // Some routers mark pages as downloads; the browser
                     // would save/show raw bytes instead of rendering.
@@ -335,7 +353,7 @@ public final class ReverseProxy {
                 }
                 JSONArray values = new JSONArray();
                 for (String value : entry.getValue()) {
-                    values.put(value);
+                    values.put(rewriteResponseHeader(name, value));
                 }
                 headers.put(name, values);
             }
@@ -353,6 +371,59 @@ public final class ReverseProxy {
         start.put("reason", reason != null ? reason : "");
         start.put("headers", headers);
         sender.send(start.toString());
+    }
+
+    /**
+     * Rewrites response headers that would send the browser to the
+     * router IP directly (leaving the relay) or make it reject
+     * cookies for the relay domain.
+     */
+    String rewriteResponseHeader(String name, String value) {
+        if (value == null) {
+            return "";
+        }
+        if (name.equalsIgnoreCase("location")
+                || name.equalsIgnoreCase("refresh")) {
+            return value.replaceAll(
+                    "(?i)https?://" + java.util.regex.Pattern.quote(gatewayIp)
+                            + "(:\\d+)?", "");
+        }
+        if (name.equalsIgnoreCase("set-cookie")) {
+            // Domain=<router IP> is rejected on the relay domain;
+            // Secure/SameSite=None can break the login session.
+            return value
+                    .replaceAll("(?i);\\s*domain=[^;]*", "")
+                    .replaceAll("(?i);\\s*secure\\b", "")
+                    .replaceAll("(?i);\\s*samesite=none", "; SameSite=Lax");
+        }
+        return value;
+    }
+
+    /**
+     * Rewrites absolute router URLs in HTML/JS/CSS/JSON to relative
+     * paths, so links, forms, scripts and AJAX stay on the relay
+     * origin instead of jumping to the unreachable router IP.
+     * ISO-8859-1 keeps a 1:1 byte mapping for any charset.
+     */
+    String rewriteBody(byte[] body) {
+        String text = new String(body, java.nio.charset.StandardCharsets.ISO_8859_1);
+        String ip = java.util.regex.Pattern.quote(gatewayIp);
+        text = text.replaceAll("(?i)https?://" + ip + "(:\\d+)?", "");
+        text = text.replaceAll("(?i)https?:\\\\/\\\\/" + ip + "(:\\d+)?", "");
+        text = text.replaceAll("//" + ip + "(:\\d+)?", "");
+        return text;
+    }
+
+    private boolean isTextual(String contentType, String path) {
+        String lower = contentType == null ? ""
+                : contentType.toLowerCase(Locale.ROOT);
+        String p = path.toLowerCase(Locale.ROOT);
+        return lower.contains("text/")
+                || lower.contains("javascript")
+                || lower.contains("json")
+                || lower.contains("xml")
+                || p.contains(".htm") || p.endsWith(".js")
+                || p.endsWith(".css") || p.endsWith(".json");
     }
 
     /** A response body stream, already decompressed when needed. */
@@ -405,6 +476,23 @@ public final class ReverseProxy {
             return new PreparedBody(new java.util.zip.InflaterInputStream(pushback), true);
         }
         return new PreparedBody(pushback, false);
+    }
+
+    /** Reads the whole body (bounded by the response size cap). */
+    private static byte[] readAll(InputStream stream, int limit)
+            throws IOException {
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        byte[] chunk = new byte[CHUNK_BYTES];
+        int read;
+        try (InputStream in = stream) {
+            while ((read = in.read(chunk)) != -1) {
+                buffer.write(chunk, 0, read);
+                if (buffer.size() > limit) {
+                    throw new IOException("Router response too large");
+                }
+            }
+        }
+        return buffer.toByteArray();
     }
 
     private long streamBody(String id, InputStream stream)

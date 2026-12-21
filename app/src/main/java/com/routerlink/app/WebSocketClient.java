@@ -20,7 +20,7 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
- * Minimal RFC 6455 WebSocket client (text messages only), written by hand
+ * Minimal RFC 6455 WebSocket client (text + binary messages), by hand
  * so RouterLink needs no extra dependency.
  *
  * <p>Supports {@code ws://} and {@code wss://} (with normal certificate and
@@ -38,6 +38,10 @@ public final class WebSocketClient {
 
         void onMessage(String text);
 
+        /** Binary message (TCP tunnel frames, protocol v2). */
+        default void onBinary(byte[] data) {
+        }
+
         /** The connection ended; {@code reason} is human-readable. */
         void onClosed(String reason);
     }
@@ -46,7 +50,7 @@ public final class WebSocketClient {
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
     private static final int MAX_HEADER_BYTES = 16 * 1024;
-    private static final long PING_INTERVAL_MS = 30_000;
+    private static final long PING_INTERVAL_MS = 15_000;
 
     private static final int OP_CONTINUATION = 0x0;
     private static final int OP_TEXT = 0x1;
@@ -90,6 +94,7 @@ public final class WebSocketClient {
 
         Socket raw = new Socket();
         raw.setTcpNoDelay(true);
+        raw.setKeepAlive(true);
         raw.connect(new InetSocketAddress(uri.getHost(), port), CONNECT_TIMEOUT_MS);
 
         Socket connected = raw;
@@ -206,18 +211,40 @@ public final class WebSocketClient {
         }
     }
 
+    /** Sends one binary message. Returns false when the socket is closed. */
+    public boolean sendBinary(byte[] data) {
+        if (!open) {
+            return false;
+        }
+        try {
+            writeFrame(OP_BINARY, data);
+            return true;
+        } catch (IOException e) {
+            closeSocket();
+            return false;
+        }
+    }
+
     /** Starts the close handshake and closes the socket. */
     public void close() {
-        if (!closeSent && open) {
-            closeSent = true;
-            try {
-                writeFrame(OP_CLOSE, new byte[0]);
-            } catch (IOException ignored) {
-                // Closing anyway.
-            }
-        }
+        // Never write to the socket on the caller's thread: Disconnect
+        // is tapped on the UI thread and a main-thread socket write
+        // throws NetworkOnMainThreadException, crashing the app.
+        boolean sendClose = !closeSent && open;
+        closeSent = true;
         open = false;
-        closeSocket();
+        Thread closer = new Thread(() -> {
+            if (sendClose) {
+                try {
+                    writeFrame(OP_CLOSE, new byte[0]);
+                } catch (Exception ignored) {
+                    // Closing anyway.
+                }
+            }
+            closeSocket();
+        }, "routerlink-ws-close");
+        closer.setDaemon(true);
+        closer.start();
     }
 
     private void closeSocket() {
@@ -253,6 +280,7 @@ public final class WebSocketClient {
     private void readLoop(InputStream in) {
         String reason = "Connection closed";
         ByteArrayOutputStream fragmented = null;
+        int fragmentedOpcode = OP_TEXT;
         try {
             while (open) {
                 int b0 = readByte(in);
@@ -305,9 +333,14 @@ public final class WebSocketClient {
                     case OP_TEXT:
                     case OP_BINARY:
                         if (fin) {
-                            listener.onMessage(new String(payload, StandardCharsets.UTF_8));
+                            if (opcode == OP_BINARY) {
+                                listener.onBinary(payload);
+                            } else {
+                                listener.onMessage(new String(payload, StandardCharsets.UTF_8));
+                            }
                         } else {
                             fragmented = new ByteArrayOutputStream();
+                            fragmentedOpcode = opcode;
                             fragmented.write(payload);
                         }
                         break;
@@ -318,8 +351,12 @@ public final class WebSocketClient {
                                 throw new IOException("Relay message too large");
                             }
                             if (fin) {
-                                listener.onMessage(new String(
-                                        fragmented.toByteArray(), StandardCharsets.UTF_8));
+                                if (fragmentedOpcode == OP_BINARY) {
+                                    listener.onBinary(fragmented.toByteArray());
+                                } else {
+                                    listener.onMessage(new String(
+                                            fragmented.toByteArray(), StandardCharsets.UTF_8));
+                                }
                                 fragmented = null;
                             }
                         }

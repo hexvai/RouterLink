@@ -1,0 +1,22 @@
+name: Build SOCKS5 helper (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "helper/**"
+      - ".github/workflows/helper-windows.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build helper
+        working-directory: helper
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: routerlink-helper-windows
+          path: helper/target/release/routerlink-helper.exe

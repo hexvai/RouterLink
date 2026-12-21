@@ -2,6 +2,13 @@ name = "routerlink-relay"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
+# Custom domain: workers.dev subdomains get media (router logo/images)
+# blocked by Cloudflare with a Terms-of-Service restriction image.
+# Serving through our own domain avoids that.
+routes = [
+  { pattern = "relay.hexbhai.cyou", custom_domain = true }
+]
+
 # One Durable Object instance per session code. SQLite-backed storage
 # works on the Workers Free plan.
 [[durable_objects.bindings]]

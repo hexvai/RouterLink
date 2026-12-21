@@ -25,6 +25,23 @@ const SESSION_TTL_MS = 30 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 60 * 1000;
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 const COOKIE_NAME = "rl_session";
+const MAX_TUNNEL_FRAME_BYTES = 64 * 1024;
+
+// Best-effort per-isolate rate limiting for session creation and
+// join attempts (code guessing). Cloudflare may run several
+// isolates, so this is a brake, not a guarantee; the join delay and
+// hashed random tokens remain the real protection.
+const rateBuckets = new Map();
+function rateLimited(request, bucket, limit, windowMs) {
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const key = bucket + ":" + ip;
+  const now = Date.now();
+  const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  hits.push(now);
+  rateBuckets.set(key, hits);
+  if (rateBuckets.size > 10000) rateBuckets.clear();
+  return hits.length > limit;
+}
 
 // ---------------------------------------------------------------------------
 // Worker entry point
@@ -39,9 +56,15 @@ export default {
       return json({ ok: true, service: "routerlink-relay", protocol: 1 });
     }
     if (path === "/api/sessions" && request.method === "POST") {
+      if (rateLimited(request, "create", 30, 10 * 60 * 1000)) {
+        return json({ error: "rate_limited" }, 429);
+      }
       return createSession(env);
     }
     if (path === "/api/join" && request.method === "POST") {
+      if (rateLimited(request, "join", 20, 10 * 60 * 1000)) {
+        return json({ error: "rate_limited", message: "Too many attempts. Wait a few minutes." }, 429);
+      }
       return joinSession(request, env, url);
     }
     if (path === "/api/status" && request.method === "GET") {
@@ -53,8 +76,21 @@ export default {
     if (path === "/join" && request.method === "GET") {
       return html(joinPage(""));
     }
+    // Direct PIN link: relay.hexbhai.cyou/123456 joins that session
+    // and redirects to the router page, no form to fill in.
+    if (request.method === "GET" && /^\/\d{6}$/.test(path)) {
+      // Higher limit than the form: the waiting page retries this
+      // link every few seconds until the phone reconnects.
+      if (rateLimited(request, "pinlink", 200, 10 * 60 * 1000)) {
+        return html(joinPage("Too many attempts. Wait a few minutes."), 429);
+      }
+      return directPinLink(request, env, url, path.slice(1));
+    }
     if (path === "/phone") {
       return phoneSocket(request, env, url);
+    }
+    if (path === "/helper") {
+      return helperSocket(request, env, url);
     }
 
     // Fresh open of the relay URL (typed, bookmark, new tab) always
@@ -118,13 +154,15 @@ async function createSession(env) {
   return json({ error: "no_free_code" }, 503);
 }
 
-async function joinSession(request, env, url) {
-  let code = "";
-  try {
-    const body = await request.json();
-    code = String(body.code || "").trim();
-  } catch {
-    return json({ error: "bad_request" }, 400);
+async function joinSession(request, env, url, codeOverride) {
+  let code = codeOverride || "";
+  if (!code) {
+    try {
+      const body = await request.json();
+      code = String(body.code || "").trim();
+    } catch {
+      return json({ error: "bad_request" }, 400);
+    }
   }
   if (!/^\d{6}$/.test(code)) {
     return json({ error: "bad_code", message: "Enter the 6-digit code from the phone." }, 400);
@@ -155,14 +193,43 @@ async function joinSession(request, env, url) {
   const { expiresAt } = await response.json();
   const maxAge = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
   const secure = url.protocol === "https:" ? "; Secure" : "";
+  // joinToken is returned for the desktop SOCKS5 helper, which
+  // cannot use the browser cookie. Same token, same hash check.
   return json(
-    { ok: true, expiresAt },
+    { ok: true, code, joinToken, expiresAt },
     200,
     {
       "set-cookie":
         `${COOKIE_NAME}=${code}.${joinToken}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}; Expires=${new Date(expiresAt).toUTCString()}${secure}`,
     }
   );
+}
+
+async function directPinLink(request, env, url, code) {
+  const joined = await joinSession(request, env, url, code);
+  if (!joined.ok) {
+    const data = await joined.json().catch(() => ({}));
+    if (data.error === "phone_not_connected") {
+      // Session exists but the phone dropped (app backgrounded,
+      // network switch). Never ask for the PIN again: wait here and
+      // retry the same link until the phone reconnects, then this
+      // page becomes the router login page by itself.
+      return html(pinWaitingPage(code), 200);
+    }
+    return html(
+      joinPage(data.message || "That code is not valid or has expired. Check the code on the phone."),
+      joined.status
+    );
+  }
+  const headers = new Headers({
+    location: "/",
+    "cache-control": "no-store",
+    // Keep the PIN in this URL out of any Referer header.
+    "referrer-policy": "no-referrer",
+  });
+  const cookie = joined.headers.get("set-cookie");
+  if (cookie) headers.set("set-cookie", cookie);
+  return new Response(null, { status: 302, headers });
 }
 
 // Lets the join page skip the code form on reload when this browser
@@ -209,6 +276,21 @@ async function phoneSocket(request, env, url) {
   return stub.fetch(new Request("https://session/internal/phone", { headers }));
 }
 
+async function helperSocket(request, env, url) {
+  if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return json({ error: "websocket_required" }, 426);
+  }
+  const code = url.searchParams.get("code") || "";
+  const token = url.searchParams.get("token") || "";
+  if (!/^\d{6}$/.test(code) || !token) {
+    return json({ error: "bad_helper_credentials" }, 401);
+  }
+  const stub = env.SESSIONS.get(env.SESSIONS.idFromName(code));
+  const headers = new Headers(request.headers);
+  headers.set("x-rl-join-token-hash", await sha256Hex(token));
+  return stub.fetch(new Request("https://session/internal/helper", { headers }));
+}
+
 // ---------------------------------------------------------------------------
 // Durable Object: one instance per session code
 // ---------------------------------------------------------------------------
@@ -235,6 +317,8 @@ export class RelaySession {
         return this.leave(request);
       case "/internal/phone":
         return this.acceptPhone(request);
+      case "/internal/helper":
+        return this.acceptHelper(request);
       default:
         return this.proxy(request, url);
     }
@@ -262,9 +346,10 @@ export class RelaySession {
     if (!session) {
       return json({ error: "no_session" }, 404);
     }
-    if (this.state.getWebSockets().length === 0) {
-      return json({ error: "phone_not_connected" }, 409);
-    }
+    // A valid session code is enough to join, even if the phone is
+    // momentarily disconnected: the browser lands on the waiting
+    // page and the router page opens by itself when the phone
+    // reconnects. Direct PIN links must never bounce back to a form.
     const { joinTokenHash } = await request.json();
     session.joinTokenHash = joinTokenHash;
     await this.state.storage.put("session", session);
@@ -281,7 +366,7 @@ export class RelaySession {
       && timingSafeEqual(session.joinTokenHash, joinTokenHash);
     return json({
       joined,
-      phoneConnected: this.state.getWebSockets().length > 0,
+      phoneConnected: this.state.getWebSockets("phone").length > 0,
       expiresAt: session.expiresAt,
     });
   }
@@ -307,13 +392,48 @@ export class RelaySession {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     // One phone per session: replace any previous socket.
-    for (const old of this.state.getWebSockets()) {
+    for (const old of this.state.getWebSockets("phone")) {
       try {
         old.close(1012, "replaced by a new phone connection");
       } catch {}
     }
-    this.state.acceptWebSocket(server);
+    this.state.acceptWebSocket(server, ["phone"]);
+    console.log("audit: phone connected", session.code);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async acceptHelper(request) {
+    const session = await this.liveSession();
+    const tokenHash = request.headers.get("x-rl-join-token-hash") || "";
+    if (!session || !session.joinTokenHash
+        || !timingSafeEqual(session.joinTokenHash, tokenHash)) {
+      return json({ error: "bad_helper_credentials" }, 401);
+    }
+    if (this.state.getWebSockets("phone").length === 0) {
+      return json({ error: "phone_not_connected" }, 409);
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    // One helper per session: replace any previous socket.
+    for (const old of this.state.getWebSockets("helper")) {
+      try {
+        old.close(1012, "replaced by a new helper connection");
+      } catch {}
+    }
+    this.state.acceptWebSocket(server, ["helper"]);
+    console.log("audit: helper joined", session.code);
+    // Ask the customer for explicit consent on the phone. The phone
+    // refuses tunnel OPEN frames until the customer taps Allow.
+    this.sendTo("phone", JSON.stringify({ type: "helper_joined" }));
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  sendTo(tag, data) {
+    for (const ws of this.state.getWebSockets(tag)) {
+      try {
+        ws.send(data);
+      } catch {}
+    }
   }
 
   async proxy(request, url) {
@@ -325,7 +445,7 @@ export class RelaySession {
     if (!session.joinTokenHash || !timingSafeEqual(session.joinTokenHash, joinTokenHash)) {
       return json({ error: "not_joined" }, 401);
     }
-    const sockets = this.state.getWebSockets();
+    const sockets = this.state.getWebSockets("phone");
     if (sockets.length === 0) {
       return text(
         "RouterLink: the phone is not connected. Ask the customer to open the app and connect, then reload.",
@@ -384,6 +504,24 @@ export class RelaySession {
   // Hibernatable WebSocket handlers (phone side).
 
   async webSocketMessage(ws, raw) {
+    const tags = this.state.getTags(ws);
+    const fromHelper = tags.includes("helper");
+
+    // Binary frame = TCP tunnel data (protocol v2). Forward verbatim
+    // to the peer; never inspect or log payload content.
+    if (typeof raw !== "string") {
+      const frame = raw instanceof ArrayBuffer ? raw : raw.buffer;
+      if (frame.byteLength < 5 || frame.byteLength > MAX_TUNNEL_FRAME_BYTES) {
+        return;
+      }
+      const type = new Uint8Array(frame)[0];
+      if (type < 0x01 || type > 0x05) {
+        return;
+      }
+      this.sendTo(fromHelper ? "phone" : "helper", frame);
+      return;
+    }
+
     let message;
     try {
       message = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
@@ -391,7 +529,25 @@ export class RelaySession {
       return;
     }
     if (message.type === "hello") {
-      return; // Phone identity/version; nothing to do in Phase 3.
+      return; // Phone identity/version.
+    }
+    if (message.type === "consent" && !fromHelper) {
+      // Customer Allow/Deny from the phone.
+      console.log("audit: consent", message.allowed ? "allowed" : "denied");
+      this.sendTo("helper", JSON.stringify({
+        type: "consent", allowed: Boolean(message.allowed),
+      }));
+      if (!message.allowed) {
+        for (const helper of this.state.getWebSockets("helper")) {
+          try {
+            helper.close(1000, "customer denied access");
+          } catch {}
+        }
+      }
+      return;
+    }
+    if (fromHelper) {
+      return; // Helper control messages are not expected.
     }
     const entry = this.pending.get(message.id);
     if (!entry) {
@@ -428,10 +584,45 @@ export class RelaySession {
   }
 
   async webSocketClose(ws, code, reason) {
+    const tags = this.state.getTags(ws);
+    // A replaced socket closing must not tear down the live session:
+    // only act when no socket with the same tag remains.
+    if (tags.includes("phone")
+        && this.state.getWebSockets("phone").length > 0) {
+      return;
+    }
+    if (tags.includes("helper")
+        && this.state.getWebSockets("helper").length > 0) {
+      return;
+    }
+    if (tags.includes("helper")) {
+      console.log("audit: helper left");
+      this.sendTo("phone", JSON.stringify({ type: "helper_left" }));
+      return;
+    }
+    console.log("audit: phone disconnected");
     this.failPending("RouterLink: the phone disconnected.");
+    for (const helper of this.state.getWebSockets("helper")) {
+      try {
+        helper.close(1012, "phone disconnected");
+      } catch {}
+    }
   }
 
   async webSocketError(ws, error) {
+    const tags = this.state.getTags(ws);
+    if (tags.includes("phone")
+        && this.state.getWebSockets("phone").length > 0) {
+      return;
+    }
+    if (tags.includes("helper")
+        && this.state.getWebSockets("helper").length > 0) {
+      return;
+    }
+    if (tags.includes("helper")) {
+      this.sendTo("phone", JSON.stringify({ type: "helper_left" }));
+      return;
+    }
     this.failPending("RouterLink: the phone connection failed.");
   }
 
@@ -480,12 +671,16 @@ function forwardHeaders(headers) {
     "host", "connection", "content-length", "transfer-encoding",
     "x-rl-join-token", "x-forwarded-for", "x-forwarded-proto",
     "x-forwarded-host", "x-real-ip", "forwarded", "via",
-    "referer", "origin", "user-agent", "accept-language",
+    // Referer/Origin name the relay; the phone rewrites them to the
+    // router. User-Agent, Accept-Language and sec-* headers are the
+    // real Chrome's and are forwarded so the router sees a normal
+    // desktop browser session.
+    "referer", "origin",
   ]);
   const out = {};
   for (const [name, value] of headers) {
     const lower = name.toLowerCase();
-    if (skip.has(lower) || lower.startsWith("cf-") || lower.startsWith("sec-")) {
+    if (skip.has(lower) || lower.startsWith("cf-")) {
       continue;
     }
     if (lower === "cookie") {
@@ -607,11 +802,53 @@ function text(body, status = 200) {
   });
 }
 
-function html(body) {
+function html(body, status = 200) {
   return new Response(body, {
+    status,
     headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
   });
 }
+
+const PAGE_CSS = `
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         margin: 0; min-height: 100vh; display: grid; place-items: center;
+         background: #0B0D12; color: #F5F7FA; padding: 20px; }
+  main { width: min(94vw, 380px); background: #151922;
+         border: 1px solid #282E3A; border-radius: 20px;
+         padding: 28px 24px; text-align: center;
+         animation: rise .45s ease both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(18px); }
+                    to { opacity: 1; transform: none; } }
+  .logo { width: 64px; height: 64px; margin: 0 auto 14px;
+          background: #26204A; border-radius: 16px;
+          display: grid; place-items: center; font-size: 30px; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: .2px; }
+  p { color: #929AAA; font-size: 14px; line-height: 1.55; margin: 0 0 6px; }
+  input { width: 100%; font-size: 30px; letter-spacing: 10px; text-align: center;
+          padding: 13px 8px 13px 18px; border-radius: 12px; margin-top: 14px;
+          border: 1px solid #282E3A; background: #0E1118; color: #F5F7FA;
+          outline: none; transition: border-color .2s; }
+  input:focus { border-color: #8B7CFF; }
+  button { width: 100%; margin-top: 14px; padding: 14px; font-size: 15px;
+           font-weight: 600; border: 0; border-radius: 12px;
+           background: #8B7CFF; color: #14101F; cursor: pointer;
+           transition: transform .12s, opacity .2s; }
+  button:hover { opacity: .92; }
+  button:active { transform: scale(.98); }
+  button:disabled { opacity: .55; cursor: wait; }
+  #error { color: #F97066; min-height: 20px; font-size: 13px; margin-top: 10px; }
+  .ghost { background: transparent; color: #929AAA; font-size: 13px;
+           font-weight: 400; margin-top: 6px; padding: 8px; }
+  .spin { width: 38px; height: 38px; margin: 16px auto;
+          border-radius: 50%; border: 4px solid #282E3A;
+          border-top-color: #8B7CFF; animation: r .8s linear infinite; }
+  @keyframes r { to { transform: rotate(360deg); } }
+  .code { font-family: ui-monospace, monospace; font-size: 26px;
+          letter-spacing: 6px; color: #B7A8FF; font-weight: 700; }
+  .foot { margin-top: 18px; font-size: 12px; color: #5B6474; }
+  a { color: #B7A8FF; text-decoration: none; }
+`;
 
 function joinPage(message) {
   return `<!doctype html>
@@ -620,41 +857,27 @@ function joinPage(message) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RouterLink — enter code</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 0; min-height: 100vh;
-         display: grid; place-items: center; background: #0f172a; color: #e2e8f0; }
-  main { width: min(92vw, 360px); background: #1e293b; border-radius: 16px;
-         padding: 28px; box-sizing: border-box; }
-  h1 { font-size: 22px; margin: 0 0 8px; }
-  p { color: #94a3b8; font-size: 14px; line-height: 1.5; }
-  input { width: 100%; box-sizing: border-box; font-size: 28px; letter-spacing: 8px;
-          text-align: center; padding: 12px; border-radius: 10px; border: 1px solid #475569;
-          background: #0f172a; color: #f8fafc; }
-  button { width: 100%; margin-top: 14px; padding: 13px; font-size: 16px; border: 0;
-           border-radius: 10px; background: #2563eb; color: white; cursor: pointer; }
-  button:disabled { opacity: .6; }
-  #error { color: #f87171; min-height: 20px; }
-</style>
+<style>${PAGE_CSS}</style>
 </head>
 <body>
 <main>
+  <div class="logo">📶</div>
   <h1>RouterLink</h1>
-  <p>Ask the customer to open the RouterLink app, tap <b>Get code &amp; connect</b>,
-     and read you the 6-digit code. The session lasts 30 minutes.</p>
+  <p>Ask the customer to open the RouterLink app, tap
+     <b>Connect remotely</b>, and read you the 6-digit code.
+     The session lasts 30 minutes.</p>
   <form id="form">
     <input id="code" inputmode="numeric" autocomplete="one-time-code"
            pattern="[0-9]{6}" maxlength="6" placeholder="000000" required autofocus>
     <p id="error">${message}</p>
     <button id="button" type="submit">Open router page</button>
   </form>
-  <button id="leave" type="button"
-          style="background:transparent;color:#94a3b8;font-size:14px">
+  <button id="leave" class="ghost" type="button">
     Disconnect previous session
   </button>
+  <div class="foot">relay.hexbhai.cyou</div>
 </main>
 <script>
-  // The PIN form always shows here: opening the relay URL asks for
-  // a new code every time, and a new code replaces the old session.
   document.getElementById('leave').addEventListener('click', async () => {
     await fetch('/api/leave', { method: 'POST' }).catch(() => {});
     document.getElementById('error').textContent =
@@ -668,6 +891,7 @@ function joinPage(message) {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     button.disabled = true;
+    button.textContent = 'Connecting…';
     error.textContent = '';
     try {
       const response = await fetch('/api/join', {
@@ -679,12 +903,14 @@ function joinPage(message) {
       if (!response.ok) {
         error.textContent = data.message || 'Could not join. Try again.';
         button.disabled = false;
+        button.textContent = 'Open router page';
         return;
       }
       location.href = '/';
     } catch {
       error.textContent = 'Network error. Try again.';
       button.disabled = false;
+      button.textContent = 'Open router page';
     }
   });
 </script>
@@ -692,6 +918,30 @@ function joinPage(message) {
 </html>`;
 }
 
+function pinWaitingPage(code) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="3;url=/${code}">
+<title>RouterLink — waiting for phone</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  <div class="logo">📶</div>
+  <h1>Waiting for the phone…</h1>
+  <div class="spin"></div>
+  <p class="code">${code}</p>
+  <p>Code is correct. The phone is reconnecting — this page opens
+     the router login by itself in a few seconds.
+     No need to type the PIN again.</p>
+  <div class="foot">relay.hexbhai.cyou/${code}</div>
+</main>
+</body>
+</html>`;
+}
 
 function waitingPage() {
   return `<!doctype html>
@@ -700,29 +950,19 @@ function waitingPage() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RouterLink — waiting for phone</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 0; min-height: 100vh;
-         display: grid; place-items: center; background: #0f172a; color: #e2e8f0; }
-  main { width: min(92vw, 380px); background: #1e293b; border-radius: 16px;
-         padding: 28px; box-sizing: border-box; text-align: center; }
-  h1 { font-size: 20px; margin: 0 0 10px; }
-  p { color: #94a3b8; font-size: 14px; line-height: 1.6; }
-  .spin { width: 34px; height: 34px; margin: 18px auto; border-radius: 50%;
-          border: 4px solid #334155; border-top-color: #3b82f6;
-          animation: r 0.9s linear infinite; }
-  @keyframes r { to { transform: rotate(360deg); } }
-  a { color: #60a5fa; }
-</style>
+<style>${PAGE_CSS}</style>
 </head>
 <body>
 <main>
+  <div class="logo">📶</div>
   <h1>Waiting for the phone…</h1>
   <div class="spin"></div>
   <p>The session is valid, but the phone is not connected right now.<br>
      Ask the customer to open RouterLink and tap
-     <b>Get code &amp; connect</b>. This page reloads itself automatically
+     <b>Connect remotely</b>. This page reloads itself automatically
      when the phone connects — no need to re-enter the code.</p>
   <p><a href="/join">Enter a different code</a></p>
+  <div class="foot">relay.hexbhai.cyou</div>
 </main>
 <script>
   async function poll() {
@@ -745,7 +985,6 @@ function waitingPage() {
 </body>
 </html>`;
 }
-
 
 function isSameOriginReferer(request, url) {
   const referer = request.headers.get("referer");
