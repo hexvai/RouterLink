@@ -702,7 +702,7 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     reconnectAttempt = 0;
-                    relayClient.sendText(ReverseProxy.helloMessage("0.5.7"));
+                    relayClient.sendText(ReverseProxy.helloMessage("0.5.8"));
                     runOnUiThread(() -> {
                         relayConnecting = false;
                         connectButton.setText(R.string.disconnect_relay);
@@ -1046,13 +1046,17 @@ public class MainActivity extends AppCompatActivity {
                 findViewById(R.id.panelWifiAnalyzer),
                 findViewById(R.id.panelDiagnostics),
                 findViewById(R.id.panelLiveSpeed),
-                findViewById(R.id.panelWifiMonitor)};
+                findViewById(R.id.panelWifiMonitor),
+                findViewById(R.id.panelDevices),
+                findViewById(R.id.panelReport)};
         String[][] tools = {
                 {"DNS Checker", "Resolution, response time, DNS servers"},
                 {"Wi-Fi Analyzer", "Nearby channels and congestion"},
                 {"Network Diagnostics", "Ping, jitter, packet loss, traceroute"},
                 {"Live Internet Speed", "Live download / upload speed"},
-                {"Wi-Fi Monitor", "Signal, channel, RSSI, quality"}};
+                {"Wi-Fi Monitor", "Signal, channel, RSSI, quality"},
+                {"Connected Devices", "LAN scan: which devices are online"},
+                {"Report to ISP", "One-tap outage / slow-net report"}};
         android.view.ViewGroup list = findViewById(R.id.toolList);
         for (int i = 0; i < tools.length; i++) {
             final int index = i;
@@ -1094,6 +1098,15 @@ public class MainActivity extends AppCompatActivity {
                 .setOnClickListener(v -> runDiagnostics());
         ((MaterialButton) findViewById(R.id.liveSpeedButton))
                 .setOnClickListener(v -> runLiveSpeed());
+        ((MaterialButton) findViewById(R.id.devicesScanButton))
+                .setOnClickListener(v -> runLanScan());
+        ((MaterialButton) findViewById(R.id.reportOutageButton))
+                .setOnClickListener(v -> sendIspReport(false));
+        ((MaterialButton) findViewById(R.id.reportSlowButton))
+                .setOnClickListener(v -> sendIspReport(true));
+        String savedIsp = getSharedPreferences("routerlink", MODE_PRIVATE)
+                .getString("isp_number", "");
+        ((TextView) findViewById(R.id.ispNumberInput)).setText(savedIsp);
     }
 
     private int dp(int value) {
@@ -1102,7 +1115,8 @@ public class MainActivity extends AppCompatActivity {
 
     private int openToolIndex = -1;
     private final String[] toolTitles = {"DNS Checker", "Wi-Fi Analyzer",
-            "Network Diagnostics", "Live Internet Speed", "Wi-Fi Monitor"};
+            "Network Diagnostics", "Live Internet Speed", "Wi-Fi Monitor",
+            "Connected Devices", "Report to ISP"};
 
     private void openTool(int index) {
         openToolIndex = index;
@@ -1126,6 +1140,228 @@ public class MainActivity extends AppCompatActivity {
         if (wifiMonitorRunning) {
             updateWifiMonitor();
         }
+    }
+
+
+    // ---- Connected devices (LAN scan) ----
+
+    private void runLanScan() {
+        setToolResult(R.id.devicesResult, "Scanning LAN…");
+        executor.execute(() -> {
+            NetworkHelper.WifiState wifi = NetworkHelper.getWifiState(this);
+            if (!wifi.isConnected() || wifi.phoneIp == null) {
+                setToolResult(R.id.devicesResult,
+                        "Connect to the router Wi-Fi first.");
+                return;
+            }
+            String prefix = wifi.phoneIp.substring(
+                    0, wifi.phoneIp.lastIndexOf('.') + 1);
+            java.util.concurrent.ConcurrentLinkedQueue<String> found =
+                    new java.util.concurrent.ConcurrentLinkedQueue<>();
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(32);
+            java.util.concurrent.CountDownLatch done =
+                    new java.util.concurrent.CountDownLatch(254);
+            for (int i = 1; i <= 254; i++) {
+                final String ip = prefix + i;
+                pool.execute(() -> {
+                    try {
+                        if (isHostAlive(wifi, ip)) {
+                            found.add(ip);
+                        }
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            try {
+                done.await(30, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            pool.shutdownNow();
+            java.util.Map<String, String> arp = readArpTable();
+            java.util.List<String> ips = new java.util.ArrayList<>(found);
+            ips.sort((a, b) -> Integer.compare(
+                    Integer.parseInt(a.substring(a.lastIndexOf('.') + 1)),
+                    Integer.parseInt(b.substring(b.lastIndexOf('.') + 1))));
+            StringBuilder out = new StringBuilder();
+            out.append(ips.size()).append(" device(s) online on ")
+                    .append(prefix).append("0/24\n\n");
+            for (String ip : ips) {
+                out.append("● ").append(ip);
+                if (ip.equals(wifi.gatewayIp)) {
+                    out.append("  (router)");
+                }
+                if (ip.equals(wifi.phoneIp)) {
+                    out.append("  (this phone)");
+                }
+                String mac = arp.get(ip);
+                if (mac != null) {
+                    out.append("\n   MAC ").append(mac);
+                }
+                out.append("\n");
+            }
+            if (ips.isEmpty()) {
+                out.append("No device replied. Some devices ignore ping;\n")
+                        .append("try again or check the router client list.");
+            }
+            setToolResult(R.id.devicesResult, out.toString());
+        });
+    }
+
+    private boolean isHostAlive(NetworkHelper.WifiState wifi, String ip) {
+        // ICMP first (fast), then a few common TCP ports for devices
+        // that ignore ping. Sockets are bound to the Wi-Fi network.
+        String ping = shell("/system/bin/ping", "-c", "1", "-W", "1", ip);
+        if (ping.contains("1 received") || ping.contains("bytes from")) {
+            return true;
+        }
+        for (int port : new int[]{80, 443, 53, 22, 445, 8080}) {
+            try (java.net.Socket socket =
+                         wifi.network.getSocketFactory().createSocket()) {
+                socket.connect(new java.net.InetSocketAddress(ip, port), 250);
+                return true;
+            } catch (Exception ignored) {
+                // Refused also proves the host is up.
+                String message = String.valueOf(ignored.getMessage());
+                if (message.contains("ECONNREFUSED")
+                        || message.contains("Connection refused")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private java.util.Map<String, String> readArpTable() {
+        java.util.Map<String, String> arp = new java.util.HashMap<>();
+        try {
+            java.util.List<String> lines = java.nio.file.Files.readAllLines(
+                    java.nio.file.Paths.get("/proc/net/arp"));
+            for (String line : lines) {
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 4 && parts[3].contains(":")
+                        && !"00:00:00:00:00:00".equals(parts[3])) {
+                    arp.put(parts[0], parts[3]);
+                }
+            }
+        } catch (Exception ignored) {
+            // ARP table may be restricted; MACs are best-effort.
+        }
+        return arp;
+    }
+
+    // ---- One-tap ISP report ----
+
+    private void sendIspReport(boolean slow) {
+        String number = inputText(R.id.ispNumberInput);
+        getSharedPreferences("routerlink", MODE_PRIVATE).edit()
+                .putString("isp_number", number).apply();
+        setToolResult(R.id.reportResult, "Collecting diagnostics…");
+        executor.execute(() -> {
+            String report = buildIspReport(slow);
+            runOnUiThread(() -> {
+                ((TextView) findViewById(R.id.reportResult)).setText(report);
+                String digits = number.replaceAll("[^0-9]", "");
+                if (!digits.isEmpty()) {
+                    // WhatsApp first, SMS fallback.
+                    try {
+                        android.content.Intent wa =
+                                new android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse("https://wa.me/"
+                                                + digits + "?text="
+                                                + android.net.Uri.encode(report)));
+                        startActivity(wa);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        android.content.Intent sms =
+                                new android.content.Intent(
+                                        android.content.Intent.ACTION_SENDTO,
+                                        android.net.Uri.parse("smsto:" + digits));
+                        sms.putExtra("sms_body", report);
+                        startActivity(sms);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                }
+                android.content.Intent share = new android.content.Intent(
+                        android.content.Intent.ACTION_SEND);
+                share.setType("text/plain");
+                share.putExtra(android.content.Intent.EXTRA_TEXT, report);
+                startActivity(android.content.Intent.createChooser(
+                        share, "Send report to ISP"));
+            });
+        });
+    }
+
+    private String buildIspReport(boolean slow) {
+        NetworkHelper.WifiState wifi = NetworkHelper.getWifiState(this);
+        StringBuilder out = new StringBuilder();
+        out.append(slow ? "Slow internet report" : "No internet report")
+                .append(" — RouterLink\n");
+        out.append("Time: ").append(new java.text.SimpleDateFormat(
+                "yyyy-MM-dd HH:mm", java.util.Locale.ROOT)
+                .format(new java.util.Date())).append("\n");
+        if (wifi.isConnected()) {
+            out.append("Wi-Fi signal: ").append(wifi.rssiDbm).append(" dBm");
+            if (wifi.frequencyMhz > 0) {
+                out.append(" · ").append(wifi.frequencyMhz >= 5000
+                        ? "5 GHz" : "2.4 GHz");
+            }
+            out.append("\nRouter (gateway): ")
+                    .append(wifi.gatewayIp != null ? wifi.gatewayIp : "?")
+                    .append("\nPhone IP: ")
+                    .append(wifi.phoneIp != null ? wifi.phoneIp : "?")
+                    .append("\n");
+        } else {
+            out.append("Wi-Fi: not connected\n");
+        }
+        if (wifi.gatewayIp != null) {
+            out.append("Ping router: ")
+                    .append(pingSummary(wifi.gatewayIp)).append("\n");
+        }
+        out.append("Ping internet (1.1.1.1): ")
+                .append(pingSummary("1.1.1.1")).append("\n");
+        long dnsStart = System.currentTimeMillis();
+        try {
+            java.net.InetAddress.getByName("one.one.one.one");
+            out.append("DNS: ok (")
+                    .append(System.currentTimeMillis() - dnsStart)
+                    .append(" ms)\n");
+        } catch (Exception e) {
+            out.append("DNS: failed\n");
+        }
+        android.content.SharedPreferences prefs =
+                getSharedPreferences("routerlink", MODE_PRIVATE);
+        float down = prefs.getFloat("health_down", -1f);
+        float latency = prefs.getFloat("health_latency", -1f);
+        if (down >= 0) {
+            out.append("Last speed test: ")
+                    .append(Math.round(down)).append(" Mbps down");
+            if (latency >= 0) {
+                out.append(", ").append(Math.round(latency)).append(" ms ping");
+            }
+            out.append("\n");
+        }
+        out.append("Please check my line. Thank you.");
+        return out.toString();
+    }
+
+    private String pingSummary(String target) {
+        String ping = shell("/system/bin/ping", "-c", "4", "-W", "2", target);
+        java.util.regex.Matcher loss = java.util.regex.Pattern
+                .compile("(\\d+)% packet loss").matcher(ping);
+        java.util.regex.Matcher rtt = java.util.regex.Pattern
+                .compile("= ([0-9.]+)/([0-9.]+)/").matcher(ping);
+        if (!rtt.find()) {
+            return "no reply";
+        }
+        String lossText = loss.find() ? loss.group(1) : "?";
+        return rtt.group(2) + " ms avg, " + lossText + "% loss";
     }
 
     private void closeTool() {
