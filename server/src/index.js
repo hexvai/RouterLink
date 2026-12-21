@@ -534,8 +534,10 @@ export class RelaySession {
     if (message.type === "consent" && !fromHelper) {
       // Customer Allow/Deny from the phone.
       console.log("audit: consent", message.allowed ? "allowed" : "denied");
+      const gateway = typeof message.gateway === "string"
+          && isPrivateIpv4(message.gateway) ? message.gateway : "";
       this.sendTo("helper", JSON.stringify({
-        type: "consent", allowed: Boolean(message.allowed),
+        type: "consent", allowed: Boolean(message.allowed), gateway,
       }));
       if (!message.allowed) {
         for (const helper of this.state.getWebSockets("helper")) {
@@ -749,6 +751,16 @@ function randomToken() {
 async function sha256Hex(text) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isPrivateIpv4(ip) {
+  const parts = String(ip).split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  return nums[0] === 10
+    || (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31)
+    || (nums[0] === 192 && nums[1] === 168);
 }
 
 function timingSafeEqual(a, b) {

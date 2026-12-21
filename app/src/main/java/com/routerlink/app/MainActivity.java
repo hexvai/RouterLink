@@ -69,6 +69,7 @@ public class MainActivity extends AppCompatActivity {
     private Runnable reconnectRunnable;
     private String lastRelayWsUrl;
     private String lastSessionCode;
+    private String lastGatewayIp;
     private final android.os.Handler mainHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -640,6 +641,7 @@ public class MainActivity extends AppCompatActivity {
         }
         lastRelayWsUrl = wsUrl;
         lastSessionCode = sessionCode;
+        lastGatewayIp = target;
         if (tcpTunnel != null) {
             tcpTunnel.shutdown();
         }
@@ -663,7 +665,7 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     reconnectAttempt = 0;
-                    relayClient.sendText(ReverseProxy.helloMessage("0.5.4"));
+                    relayClient.sendText(ReverseProxy.helloMessage("0.5.5"));
                     runOnUiThread(() -> {
                         relayConnecting = false;
                         connectButton.setText(R.string.disconnect_relay);
@@ -937,7 +939,11 @@ public class MainActivity extends AppCompatActivity {
                     }
                     if (relayClient != null) {
                         relayClient.sendText(
-                                "{\"type\":\"consent\",\"allowed\":true}");
+                                "{\"type\":\"consent\",\"allowed\":true,"
+                                        + "\"gateway\":\""
+                                        + (lastGatewayIp != null
+                                                ? lastGatewayIp : "")
+                                        + "\"}");
                     }
                     appendProxyLog("You allowed technician access");
                     setProxyStatus("Technician connected. Router access "

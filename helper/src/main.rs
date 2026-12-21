@@ -44,6 +44,10 @@ enum Event {
 struct Tunnel {
     /// Frames to the relay, drained by the WebSocket writer task.
     out: mpsc::Sender<Message>,
+    /// The customer's router gateway IP, sent by the phone with
+    /// consent. Only this IP may be opened through the tunnel, so
+    /// the browser Host header always matches the real router.
+    gateway: Ipv4Addr,
     conns: Mutex<HashMap<u32, mpsc::UnboundedSender<Event>>>,
     next_id: AtomicU32,
 }
@@ -125,26 +129,38 @@ async fn main() {
         while let Some(message) = ws_read.next().await {
             match message {
                 Ok(Message::Text(text)) if text.contains("\"consent\"") => {
-                    return text.contains("\"allowed\":true")
+                    let allowed = text.contains("\"allowed\":true")
                         || text.contains("\"allowed\": true");
+                    let gateway = json_lite::parse(&text)
+                        .get_str("gateway")
+                        .and_then(|g| g.parse::<Ipv4Addr>().ok())
+                        .filter(|ip| is_private_ipv4(*ip));
+                    return (allowed, gateway);
                 }
-                Ok(Message::Close(_)) => return false,
+                Ok(Message::Close(_)) => return (false, None),
                 Ok(_) => continue,
-                Err(_) => return false,
+                Err(_) => return (false, None),
             }
         }
-        false
+        (false, None)
     })
     .await;
-    match consent {
-        Ok(true) => println!("Customer allowed access."),
-        Ok(false) => fatal("customer denied access or session ended"),
+    let gateway = match consent {
+        Ok((true, Some(gateway))) => {
+            println!("Customer allowed access. Router gateway: {gateway}");
+            gateway
+        }
+        Ok((true, None)) => fatal(
+            "phone did not send its gateway IP; update the RouterLink app",
+        ),
+        Ok((false, _)) => fatal("customer denied access or session ended"),
         Err(_) => fatal("customer did not approve in time"),
-    }
+    };
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
     let tunnel = Arc::new(Tunnel {
         out: out_tx,
+        gateway,
         conns: Mutex::new(HashMap::new()),
         next_id: AtomicU32::new(1),
     });
@@ -201,7 +217,8 @@ async fn main() {
         .unwrap_or_else(|e| fatal(&format!("cannot listen on 127.0.0.1:{socks_port}: {e}")));
     println!("SOCKS5 proxy ready on 127.0.0.1:{socks_port}");
     println!("Start Chrome with:  chrome --proxy-server=\"socks5://127.0.0.1:{socks_port}\"");
-    println!("Then open the router IP, e.g. http://192.168.0.1/  (Ctrl+C to stop)");
+    println!("Then open the router page:  http://{gateway}/  (Ctrl+C to stop)");
+    println!("Only {gateway} is allowed through this tunnel.");
 
     loop {
         match listener.accept().await {
@@ -244,7 +261,11 @@ async fn handle_socks(mut stream: TcpStream, tunnel: Arc<Tunnel>) {
         Some(target) => target,
         None => return,
     };
-    if !is_private_ipv4(ip) || !ALLOWED_PORTS.contains(&port) {
+    if ip != tunnel.gateway || !ALLOWED_PORTS.contains(&port) {
+        eprintln!(
+            "Refused {ip}:{port} - only the router gateway {} is allowed. Open http://{}/",
+            tunnel.gateway, tunnel.gateway
+        );
         let _ = stream.write_all(&socks_reply(0x02)).await; // not allowed
         return;
     }
